@@ -32,3 +32,7 @@ open build/DerivedData/Build/Products/Release/Quiltdown.app
 
 - No Screen Recording permission. Apple Notes needs Automation access (asked once). macOS may ask once about clipboard access.
 - No network calls, no telemetry, no bundled models, no third-party dependencies (the notch panel is custom, not DynamicNotchKit).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

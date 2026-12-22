@@ -14,7 +14,7 @@ struct StatusMessage: Equatable, Identifiable {
 /// All heavy work happens in the background while the user keeps snapping:
 ///
 /// 1. **OCR** – every snap is read with Vision as soon as it arrives (one at a time, in order).
-/// 2. **Stitch check** – the snap is matched against the previous one (~75 ms). The match
+/// 2. **Stitch check** – the snap is matched against the previous one. The match
 ///    tells where the two snaps overlap; the text blocks in the overlap are dropped
 ///    from one side, cut at the same whitespace row the image stitch uses.
 /// 3. **Cleanup** – once a snap's text is known, Apple Intelligence cleans it in the
@@ -63,6 +63,8 @@ final class SessionController {
     @ObservationIgnored private var ocrTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var ocrChain: Task<Void, Never>?
     @ObservationIgnored private var cleanupChain: Task<Void, Never>?
+    /// Trimmed text by snap and cut rows: every background result asks for all of them again.
+    @ObservationIgnored private var trimmed: [TrimKey: TrimmedText] = [:]
     /// Cleaned blocks keyed by the Markdown of the input blocks.
     @ObservationIgnored private var cleaned: [String: [MarkdownBlock]] = [:]
     @ObservationIgnored private var queuedCleanups = Set<String>()
@@ -128,6 +130,8 @@ final class SessionController {
             snap.status = .first
             snap.placement = Placement(page: 0, y: 0, x: 0)
             snaps.append(snap)
+            monitor.isSessionActive = true
+            if aiActive { MarkdownCleaner.prewarm() } // loads while the first snap is read
             show(.info, "Session started")
         } else {
             snaps.append(snap) // .checking until placed
@@ -192,43 +196,28 @@ final class SessionController {
             let threshold = session.preferences.stitchThreshold
             let image = snap.image
             let found = await Task.detached(priority: .userInitiated) {
-                () -> (placement: Placement?, reason: NoOverlapReason?, key: PairKey?, outcome: StitchOutcome?) in
-                // Both directions are scored and the most confident match wins: on
-                // repetitive pages a wrong direction can pass with a small overlap.
-                // Older snaps are only searched while no near-perfect match was found.
-                var reason: NoOverlapReason?
-                var best: (placement: Placement, key: PairKey, outcome: StitchOutcome, confidence: Double)?
-                for candidate in candidates {
-                    let p = candidate.placement
-                    let below = Stitcher.match(previous: candidate.image, current: image, threshold: threshold)
-                    if case let .stitched(m) = below, m.confidence > (best?.confidence ?? 0) {
-                        best = (Placement(page: p.page, y: p.y + m.offset, x: p.x + m.xOffset),
-                                PairKey(upper: candidate.id, lower: id), below, m.confidence)
-                    }
-                    if reason == nil, case let .noOverlap(r) = below { reason = r }
-                    if let best, best.confidence >= 0.98 { break } // usual case: scrolled down
-                    // Scrolled up: the new snap ends where the candidate begins.
-                    let above = Stitcher.match(previous: image, current: candidate.image, threshold: threshold)
-                    if case let .stitched(m) = above, m.confidence > (best?.confidence ?? 0) {
-                        best = (Placement(page: p.page, y: p.y - m.offset, x: p.x - m.xOffset),
-                                PairKey(upper: id, lower: candidate.id), above, m.confidence)
-                    }
-                    if let best, best.confidence >= 0.98 { break }
-                }
-                if let best { return (best.placement, nil, best.key, best.outcome) }
-                return (nil, reason, nil, nil)
+                Stitcher.neighbor(of: image, in: candidates.map(\.image), threshold: threshold)
             }.value
             guard gen == session.generation, let index = session.snaps.firstIndex(where: { $0.id == id }) else { return }
-            if let key = found.key, let outcome = found.outcome { session.pairCache[key] = outcome }
+            var placement: Placement?
+            if let neighbor = found.neighbor {
+                let (candidate, match) = (candidates[neighbor.candidate], neighbor.match)
+                let sign = neighbor.isAbove ? -1 : 1
+                placement = Placement(page: candidate.placement.page,
+                                      y: candidate.placement.y + sign * match.offset,
+                                      x: candidate.placement.x + sign * match.xOffset)
+                let key = neighbor.isAbove ? PairKey(upper: id, lower: candidate.id) : PairKey(upper: candidate.id, lower: id)
+                session.pairCache[key] = .stitched(match)
+            }
             let newPage = (session.snaps.compactMap { $0.placement?.page }.max() ?? -1) + 1
-            session.snaps[index].placement = found.placement ?? Placement(page: newPage, y: 0, x: 0)
-            session.snaps[index].pageReason = found.placement == nil ? (found.reason ?? .lowConfidence(0)) : nil
+            session.snaps[index].placement = placement ?? Placement(page: newPage, y: 0, x: 0)
+            session.snaps[index].pageReason = placement == nil ? (found.reason ?? .lowConfidence(0)) : nil
             await session.updateOrder(gen)
             guard gen == session.generation, id == session.newestSnapID else { return }
             if let reason = session.lastSnapWarning {
                 session.show(.warning, reason.shortMessage, for: 3)
             } else {
-                session.show(.success, found.key?.upper == id ? "Stitched above" : "Stitched", for: 1.2)
+                session.show(.success, found.neighbor?.isAbove == true ? "Stitched above" : "Stitched", for: 1.2)
             }
         }
     }
@@ -310,7 +299,7 @@ final class SessionController {
         applyStatuses()
         scheduleReorder() // the snap after it now follows a different one
         show(.info, snaps.isEmpty ? "Session discarded" : "Last snap removed")
-        if snaps.isEmpty { resetCaches() } else { scheduleCleanups() } // the new last snap loses its trim
+        if snaps.isEmpty { resetSession() } else { scheduleCleanups() } // the new last snap loses its trim
     }
 
     func discardSession() {
@@ -324,7 +313,7 @@ final class SessionController {
     /// The snap's blocks with the overlap removed: blocks above the cut to the previous
     /// snap and below the cut to the next one belong to the neighbor. nil while the snap's
     /// OCR or a needed stitch check is still running. The last snap has no lower cut.
-    private func trimmedBlocks(at index: Int) -> [MarkdownBlock]? {
+    private func trimmedText(at index: Int) -> TrimmedText? {
         let snap = snaps[index]
         guard let ocr = snap.ocr, snap.status != .checking else { return nil }
         var lower = -Double.infinity
@@ -337,7 +326,29 @@ final class SessionController {
             default: break
             }
         }
-        return MarkdownSerializer.consolidateLists(ocr.filter { $0.center >= lower && $0.center < upper }.map(\.block))
+        let key = TrimKey(snap: snap.id, lower: lower, upper: upper)
+        if let known = trimmed[key] { return known }
+        let text = TrimmedText(MarkdownSerializer.consolidateLists(
+            ocr.filter { $0.center >= lower && $0.center < upper }.map(\.block)))
+        trimmed[key] = text
+        return text
+    }
+
+    private struct TrimKey: Hashable {
+        let snap: UUID
+        let lower: Double
+        let upper: Double
+    }
+
+    /// A snap's blocks and their Markdown, which identifies them in the cleanup cache.
+    private struct TrimmedText {
+        let blocks: [MarkdownBlock]
+        let markdown: String
+
+        init(_ blocks: [MarkdownBlock]) {
+            self.blocks = blocks
+            markdown = MarkdownBlock.render(blocks)
+        }
     }
 
     private var aiActive: Bool {
@@ -349,14 +360,14 @@ final class SessionController {
     private func scheduleCleanups() {
         guard aiActive else { return }
         for index in snaps.indices {
-            if let blocks = trimmedBlocks(at: index) { enqueueCleanup(blocks) }
+            if let text = trimmedText(at: index) { enqueueCleanup(text) }
         }
         updateCleanupProgress()
         scheduleTitle()
     }
 
-    private func enqueueCleanup(_ blocks: [MarkdownBlock]) {
-        let key = MarkdownBlock.render(blocks)
+    private func enqueueCleanup(_ text: TrimmedText) {
+        let key = text.markdown
         guard !key.isEmpty, cleaned[key] == nil, !queuedCleanups.contains(key) else { return }
         queuedCleanups.insert(key)
         pendingCleanups += 1
@@ -370,7 +381,7 @@ final class SessionController {
             }
             // A newer snap may have changed this snap's text: skip work nobody needs.
             guard self.neededKeys().contains(key) else { return }
-            let result = await MarkdownCleaner.cleanToBlocks(blocks)
+            let result = await MarkdownCleaner.cleanToBlocks(text.blocks)
             self.cleaned[key] = result.blocks
             self.rejectedChunks += result.rejectedChunks
             self.updateCleanupProgress()
@@ -381,8 +392,7 @@ final class SessionController {
 
     private func updateCleanupProgress() {
         cleanedCount = snaps.indices.filter { index in
-            guard let blocks = trimmedBlocks(at: index) else { return false }
-            let key = MarkdownBlock.render(blocks)
+            guard let key = trimmedText(at: index)?.markdown else { return false }
             return key.isEmpty || cleaned[key] != nil
         }.count
     }
@@ -390,13 +400,12 @@ final class SessionController {
     var cleanupProgressText: String { "Cleaning up \(cleanedCount)/\(snapCount)…" }
 
     private func neededKeys() -> Set<String> {
-        Set(snaps.indices.compactMap { trimmedBlocks(at: $0) }.map(MarkdownBlock.render))
+        Set(snaps.indices.compactMap { trimmedText(at: $0)?.markdown })
     }
 
     /// Writes the title in the background once the first snap is cleaned (FR23).
     private func scheduleTitle() {
-        guard titleTask == nil, !snaps.isEmpty, let first = trimmedBlocks(at: 0) else { return }
-        let key = MarkdownBlock.render(first)
+        guard titleTask == nil, !snaps.isEmpty, let key = trimmedText(at: 0)?.markdown else { return }
         guard title?.key != key, let cleanedFirst = cleaned[key] else { return }
         let markdown = MarkdownBlock.render(cleanedFirst)
         titleTask = Task { [weak self] in
@@ -436,8 +445,9 @@ final class SessionController {
         }
 
         let captureDate = snaps.first?.capturedAt ?? Date()
-        let perSnap = snaps.indices.map { trimmedBlocks(at: $0) ?? [] }
-        var parts = perSnap
+        let perSnap = snaps.indices.map { trimmedText(at: $0) ?? TrimmedText([]) }
+        var parts = perSnap.map(\.blocks)
+        let needsTitle = output == .note // copied Markdown has none, so don't wait for the model
         var noteTitle: String?
 
         // 2. Apple Intelligence cleanup (FR21–FR25): most snaps are already done.
@@ -450,10 +460,10 @@ final class SessionController {
                     show(.progress, cleanupProgressText, for: nil)
                     await cleanupChain?.value
                 }
-                parts = perSnap.map { cleaned[MarkdownBlock.render($0)] ?? $0 }
-                await titleTask?.value
-                if let first = perSnap.first, let title, title.key == MarkdownBlock.render(first) {
-                    noteTitle = title.text
+                parts = perSnap.map { cleaned[$0.markdown] ?? $0.blocks }
+                if needsTitle {
+                    await titleTask?.value
+                    if let title, title.key == perSnap.first?.markdown { noteTitle = title.text }
                 }
             case let .unavailable(reason):
                 if !preferences.didAnnounceAIUnavailable {
@@ -471,7 +481,7 @@ final class SessionController {
             return
         }
         let markdown = MarkdownBlock.render(blocks)
-        if noteTitle == nil, aiActive {
+        if needsTitle, noteTitle == nil, aiActive {
             show(.progress, "Writing title…", for: nil)
             noteTitle = await MarkdownCleaner.title(for: markdown)
         }
@@ -500,7 +510,10 @@ final class SessionController {
                         ? await Task.detached { Page.build(from: snapshot).compactMap { $0.render() } }.value
                         : []
                     let note = NoteContent(title: finalTitle, date: captureDate, markdown: markdown, pageImages: images)
-                    let url = try NoteWriter.writeToFolder(note, folder: URL(fileURLWithPath: path), saveImages: saveImages)
+                    // PNG encoding of tall pages takes a while: keep it off the main thread.
+                    let url = try await Task.detached(priority: .userInitiated) {
+                        try NoteWriter.writeToFolder(note, folder: URL(fileURLWithPath: path), saveImages: saveImages)
+                    }.value
                     show(.success, "Saved \(url.lastPathComponent)", for: 2)
                     if preferences.openNoteAfterCreating { NSWorkspace.shared.open(url) }
                 }
@@ -552,10 +565,12 @@ final class SessionController {
         pendingChecks = 0
         pairCache.removeAll()
         snaps.removeAll()
-        resetCaches()
+        resetSession()
     }
 
-    private func resetCaches() {
+    private func resetSession() {
+        monitor.isSessionActive = false
+        trimmed.removeAll()
         cleaned.removeAll()
         cleanedCount = 0
         title = nil

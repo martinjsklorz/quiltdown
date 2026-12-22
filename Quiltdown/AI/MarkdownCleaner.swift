@@ -29,6 +29,16 @@ enum MarkdownCleaner {
         }
     }
 
+    /// Kept so the model stays requested after `prewarm` returns.
+    @MainActor private static var prewarmed: LanguageModelSession?
+
+    /// Loads the model into memory, so the first cleanup doesn't wait for it.
+    @MainActor static func prewarm() {
+        let session = LanguageModelSession(instructions: instructions)
+        session.prewarm()
+        prewarmed = session
+    }
+
     @Generable
     struct Clutter {
         @Guide(description: "Numbers of the blocks that are user-interface text (menus, buttons, toolbars, navigation, cookie banners, page numbers, player controls), not part of the document. Empty if there are none.")

@@ -103,7 +103,7 @@ extension Stitcher {
             let ratio = scale / midScale
             let found = refine(ma, mb, dx: Int((Double(candidate.dx) * ratio).rounded()),
                                dy: Int((Double(candidate.dy) * ratio).rounded()),
-                               radius: Int(ratio.rounded(.up)) + 1, rowStride: 1,
+                               radius: Int(ratio.rounded(.up)) + 1,
                                minColumns: Int(Double(minColumns) / midScale),
                                minRows: max(3, Int((Double(minOverlapPixels) / midScale).rounded(.up))),
                                scrollbar: max(1, Int((Double(scrollbarPixels) / midScale).rounded(.up))),
@@ -119,10 +119,10 @@ extension Stitcher {
         // Mid-resolution scores are only used for ranking: at a fractional offset the
         // resampled text blurs and scores drop well below full resolution.
         for candidate in midResults.prefix(fullResolutionCandidates) where candidate.score >= anyOffsetCoarseAcceptance {
-            // Every second row is enough to locate the peak; the winner is rescored on all rows.
+            // A sample of the rows is enough to locate the peak; the winner is rescored on all rows.
             guard let found = refine(fa, fb, dx: Int((Double(candidate.dx) * midScale).rounded()),
                                      dy: Int((Double(candidate.dy) * midScale).rounded()),
-                                     radius: Int(midScale.rounded(.up)) + 1, rowStride: 2,
+                                     radius: Int(midScale.rounded(.up)) + 1,
                                      minColumns: minColumns, minRows: minOverlapPixels,
                                      scrollbar: scrollbarPixels, tolerance: 6),
                   let exact = ncc(fa, fb, dx: found.dx, dy: found.dy, cols: found.cols, rows: found.rows)
@@ -157,7 +157,7 @@ extension Stitcher {
     /// Best offset near (dx, dy): a separable search (dy, then dx) within `radius`, then
     /// a joint ±1 search. Mismatching header/footer rows are found once at the estimate.
     private static func refine(_ a: GrayImage, _ b: GrayImage, dx cx: Int, dy cy: Int, radius: Int,
-                               rowStride: Int, minColumns: Int, minRows: Int, scrollbar: Int,
+                               minColumns: Int, minRows: Int, scrollbar: Int,
                                tolerance: Float)
         -> (dx: Int, dy: Int, score: Double, cols: Range<Int>, rows: Range<Int>)? {
         guard let region = overlap(a, b, dx: cx, dy: max(1, cy), scrollbar: scrollbar) else { return nil }
@@ -169,7 +169,7 @@ extension Stitcher {
                   r.cols.count >= minColumns else { return nil }
             let rows = max(r.rows.lowerBound, trimmed.lowerBound)..<min(r.rows.upperBound, trimmed.upperBound)
             guard rows.count >= minRows,
-                  let s = ncc(a, b, dx: dx, dy: dy, cols: r.cols, rows: rows, rowStride: rowStride) else { return nil }
+                  let s = ncc(a, b, dx: dx, dy: dy, cols: r.cols, rows: rows, rowStride: sampleStride(rows: rows.count)) else { return nil }
             return (s, r.cols, rows)
         }
 
@@ -212,24 +212,19 @@ extension Stitcher {
         let limit = Int(Double(rows.count) * 0.3)
         guard limit > 0 else { return rows }
         let w = cols.count
-        var scratch = [Float](repeating: 0, count: w)
-        func mismatch(_ r: Int) -> Bool {
-            var mean: Float = 0
-            a.pixels.withUnsafeBufferPointer { pa in
-                b.pixels.withUnsafeBufferPointer { pb in
-                    let ra = pa.baseAddress! + (r + dy) * a.width + cols.lowerBound + dx
-                    let rb = pb.baseAddress! + r * b.width + cols.lowerBound
-                    vDSP_vsub(rb, 1, ra, 1, &scratch, 1, vDSP_Length(w))
-                    vDSP_meamgv(scratch, 1, &mean, vDSP_Length(w))
+        return a.pixels.withUnsafeBufferPointer { pa in
+            b.pixels.withUnsafeBufferPointer { pb in
+                func mismatch(_ r: Int) -> Bool {
+                    let sum = PixelSums.absoluteDifference(pa.baseAddress! + (r + dy) * a.width + cols.lowerBound + dx,
+                                                           pb.baseAddress! + r * b.width + cols.lowerBound, w)
+                    return Float(sum) > tolerance * Float(w)
                 }
+                // The innermost mismatching row decides, so search from the inside out.
+                let lead = (0..<limit).last { mismatch(rows.lowerBound + $0) }.map { $0 + 1 } ?? 0
+                let trail = (0..<limit).last { mismatch(rows.upperBound - 1 - $0) }.map { $0 + 1 } ?? 0
+                return (rows.lowerBound + lead)..<max(rows.lowerBound + lead, rows.upperBound - trail)
             }
-            return mean > tolerance
         }
-        var lead = 0
-        for i in 0..<limit where mismatch(rows.lowerBound + i) { lead = i + 1 }
-        var trail = 0
-        for i in 0..<limit where mismatch(rows.upperBound - 1 - i) { trail = i + 1 }
-        return (rows.lowerBound + lead)..<max(rows.lowerBound + lead, rows.upperBound - trail)
     }
 
     /// NCC between `b[rows, cols]` and the matching rectangle of `a` at (dx, dy).
@@ -241,23 +236,21 @@ extension Stitcher {
               cols.lowerBound + dx >= 0, cols.upperBound + dx <= a.width,
               rows.upperBound <= b.height, cols.upperBound <= b.width
         else { return nil }
-        var sa = 0.0, qa = 0.0, sb = 0.0, qb = 0.0, dot = 0.0
+        var totals = PairTotals()
         a.pixels.withUnsafeBufferPointer { pa in
             b.pixels.withUnsafeBufferPointer { pb in
                 for r in stride(from: rows.lowerBound, to: rows.upperBound, by: rowStride) {
-                    let ra = UnsafeBufferPointer(start: pa.baseAddress! + (r + dy) * a.width + cols.lowerBound + dx, count: w)
-                    let rb = UnsafeBufferPointer(start: pb.baseAddress! + r * b.width + cols.lowerBound, count: w)
-                    sa += Double(vDSP.sum(ra)); qa += Double(vDSP.sumOfSquares(ra))
-                    sb += Double(vDSP.sum(rb)); qb += Double(vDSP.sumOfSquares(rb))
-                    dot += Double(vDSP.dot(ra, rb))
+                    let ra = pa.baseAddress! + (r + dy) * a.width + cols.lowerBound + dx
+                    let rb = pb.baseAddress! + r * b.width + cols.lowerBound
+                    let (sumA, squaresA) = PixelSums.sumAndSquares(ra, w)
+                    let (sumB, squaresB) = PixelSums.sumAndSquares(rb, w)
+                    totals.sumA += Int(sumA); totals.squaresA += Int(squaresA)
+                    totals.sumB += Int(sumB); totals.squaresB += Int(squaresB)
+                    totals.dot += Int(PixelSums.dot(ra, rb, w))
                 }
             }
         }
-        let count = Double(w * ((rows.count + rowStride - 1) / rowStride))
-        let varA = qa - sa * sa / count
-        let varB = qb - sb * sb / count
-        guard varA > 4 * count, varB > 4 * count else { return nil }
-        return (dot - sa * sb / count) / (varA * varB).squareRoot()
+        return totals.correlation(count: w * ((rows.count + rowStride - 1) / rowStride))
     }
 
     // MARK: - Phase correlation
@@ -329,12 +322,14 @@ extension Stitcher {
 
     /// Copies `image` (mean removed) into the top-left of an n×n grid.
     private static func place(_ image: GrayImage, into grid: inout [Float], n: Int) {
-        var negMean = -vDSP.mean(image.pixels)
+        let total = image.pixels.reduce(0) { $0 + Int($1) }
+        var negMean = -Float(total) / Float(image.pixels.count)
         image.pixels.withUnsafeBufferPointer { src in
             grid.withUnsafeMutableBufferPointer { dst in
                 for y in 0..<image.height {
-                    vDSP_vsadd(src.baseAddress! + y * image.width, 1, &negMean,
-                               dst.baseAddress! + y * n, 1, vDSP_Length(image.width))
+                    let row = dst.baseAddress! + y * n
+                    vDSP_vfltu8(src.baseAddress! + y * image.width, 1, row, 1, vDSP_Length(image.width))
+                    vDSP_vsadd(row, 1, &negMean, row, 1, vDSP_Length(image.width))
                 }
             }
         }

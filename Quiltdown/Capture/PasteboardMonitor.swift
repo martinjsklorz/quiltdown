@@ -22,6 +22,12 @@ final class PasteboardMonitor {
 
     private(set) var isRunning = false
 
+    /// During a session the next snap is expected any moment, so the clipboard is checked
+    /// more often; otherwise less often, to save energy.
+    var isSessionActive = false {
+        didSet { if isRunning, isSessionActive != oldValue { scheduleTimer() } }
+    }
+
     init() {
         lastChangeCount = NSPasteboard.general.changeCount
     }
@@ -31,10 +37,16 @@ final class PasteboardMonitor {
         isRunning = true
         // Skip whatever is already on the clipboard when monitoring starts.
         lastChangeCount = pasteboard.changeCount
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        scheduleTimer()
+    }
+
+    private func scheduleTimer() {
+        timer?.invalidate()
+        let interval = isSessionActive ? 0.1 : 0.25
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        timer.tolerance = 0.05
+        timer.tolerance = interval / 5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }

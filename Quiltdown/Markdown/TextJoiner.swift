@@ -55,34 +55,137 @@ enum TextJoiner {
 
     /// Lowercased letters and digits only, for fuzzy comparison.
     static func normalized(_ text: String) -> String {
-        String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(Character.init))
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.lowercased().unicodeScalars where isAlphanumeric(scalar) { scalars.append(scalar) }
+        return String(scalars)
     }
 
-    private static func digitRuns(_ text: String) -> [Substring] {
-        text.split(whereSeparator: { !$0.isNumber })
+    private static let latinLimit = 0x300
+    private static let latin = (0..<UInt32(latinLimit)).map { Unicode.Scalar($0)! }
+    private static let latinAlphanumerics = latin.map(CharacterSet.alphanumerics.contains)
+    private static let latinNumbers = latin.map { $0.properties.numericType != nil }
+    /// Lowercase letter or digit, 0 for characters that normalization drops, nil for the
+    /// one letter (İ) whose lowercase form is not a single Latin scalar.
+    private static let latinNormalized: [UInt16?] = latin.map { scalar in
+        guard latinAlphanumerics[Int(scalar.value)] else { return 0 }
+        let lower = Array(scalar.properties.lowercaseMapping.unicodeScalars)
+        return lower.count == 1 && lower[0].value < latinLimit ? UInt16(lower[0].value) : nil
+    }
+
+    private static func isAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value < latinLimit ? latinAlphanumerics[Int(scalar.value)] : CharacterSet.alphanumerics.contains(scalar)
+    }
+
+    /// The normalized scalars of a text whose letters are all Latin; nil for other texts.
+    private static func normalizedLatin(_ text: String) -> [UInt16]? {
+        var result: [UInt16] = []
+        result.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            if scalar.value < latinLimit {
+                guard let value = latinNormalized[Int(scalar.value)] else { return nil }
+                if value != 0 { result.append(value) }
+            } else if isAlphanumeric(scalar) {
+                return nil
+            }
+        }
+        return result
+    }
+
+    /// The runs of digits in `text`, separated by spaces.
+    private static func numbers(in text: String) -> String {
+        let hasNumber = text.unicodeScalars.contains {
+            $0.value < latinLimit ? latinNumbers[Int($0.value)] : $0.properties.numericType != nil
+        }
+        return hasNumber ? text.split(whereSeparator: { !$0.isNumber }).joined(separator: " ") : ""
+    }
+
+    /// A line prepared for comparison, so comparing it with many others normalizes it once.
+    struct ComparisonKey {
+        /// Normalized characters. Below U+0300 (Latin without combining marks) every scalar
+        /// is one character and is stored as its value.
+        fileprivate enum Characters {
+            case latin([UInt16])
+            case other([Character])
+        }
+
+        fileprivate let characters: Characters
+        fileprivate let numbers: String
+
+        /// Number of normalized characters.
+        var count: Int {
+            switch characters {
+            case let .latin(values): return values.count
+            case let .other(values): return values.count
+            }
+        }
+
+        init(_ text: String) {
+            characters = TextJoiner.normalizedLatin(text).map(Characters.latin)
+                ?? .other(Array(TextJoiner.normalized(text)))
+            numbers = TextJoiner.numbers(in: text)
+        }
+
+        fileprivate var asCharacters: [Character] {
+            switch characters {
+            case let .latin(values): return values.map { Character(Unicode.Scalar($0)!) }
+            case let .other(values): return values
+            }
+        }
     }
 
     /// Similarity in 0...1 based on Levenshtein distance of normalized strings.
     /// Lines that differ in their numbers ("Line 27" vs "Line 28", "€40" vs "€50") are
     /// never considered the same, however similar the rest is.
     static func similarity(_ a: String, _ b: String) -> Double {
-        if digitRuns(a) != digitRuns(b) { return 0 }
-        let x = Array(normalized(a)), y = Array(normalized(b))
+        similarity(ComparisonKey(a), ComparisonKey(b), atLeast: 0)
+    }
+
+    static func isSimilar(_ a: ComparisonKey, _ b: ComparisonKey) -> Bool {
+        similarity(a, b, atLeast: 0.9) >= 0.9
+    }
+
+    /// The similarity, or 0 as soon as it is known to be below `minimum`.
+    private static func similarity(_ a: ComparisonKey, _ b: ComparisonKey, atLeast minimum: Double) -> Double {
+        if a.numbers != b.numbers { return 0 }
+        if case let .latin(x) = a.characters, case let .latin(y) = b.characters { return similarity(x, y, atLeast: minimum) }
+        return similarity(a.asCharacters, b.asCharacters, atLeast: minimum)
+    }
+
+    private static func similarity<T: Equatable>(_ x: [T], _ y: [T], atLeast minimum: Double) -> Double {
         if x.isEmpty && y.isEmpty { return 1 }
         if x.isEmpty || y.isEmpty { return 0 }
         // Quick reject on very different lengths.
         let longer = max(x.count, y.count)
         if Double(abs(x.count - y.count)) / Double(longer) > 0.2 { return 0 }
-        var previous = Array(0...y.count)
-        var current = [Int](repeating: 0, count: y.count + 1)
+        // One edit more than allowed absorbs rounding; callers compare the exact value.
+        let limit = min(longer, Int(Double(longer) * (1 - minimum)) + 1)
+        guard let distance = editDistance(x, y, limit: limit) else { return 0 }
+        return 1 - Double(distance) / Double(longer)
+    }
+
+    /// Levenshtein distance, or nil if it exceeds `limit`. Only cells within `limit` of the
+    /// diagonal can lie on such a path, so only those are computed.
+    private static func editDistance<T: Equatable>(_ x: [T], _ y: [T], limit: Int) -> Int? {
+        guard abs(x.count - y.count) <= limit else { return nil }
+        if x == y { return 0 }
+        let outside = limit + 1
+        var previous = (0...y.count).map { min($0, outside) }
+        var current = [Int](repeating: outside, count: y.count + 1)
         for i in 1...x.count {
-            current[0] = i
-            for j in 1...y.count {
+            let from = max(1, i - limit), to = min(y.count, i + limit)
+            guard from <= to else { return nil }
+            current[from - 1] = from == 1 ? min(i, outside) : outside
+            var rowMinimum = current[from - 1]
+            for j in from...to {
                 let cost = x[i - 1] == y[j - 1] ? 0 : 1
-                current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+                // The cell above the band's right edge was never computed.
+                let above = j == i + limit ? outside : previous[j]
+                current[j] = min(above + 1, current[j - 1] + 1, previous[j - 1] + cost)
+                rowMinimum = min(rowMinimum, current[j])
             }
+            if rowMinimum > limit { return nil }
             swap(&previous, &current)
         }
-        return 1 - Double(previous[y.count]) / Double(longer)
+        return previous[y.count] <= limit ? previous[y.count] : nil
     }
 }

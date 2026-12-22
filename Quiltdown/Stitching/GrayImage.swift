@@ -1,16 +1,44 @@
 import Accelerate
 import CoreGraphics
 
-/// A single-channel float image, row-major, top row first.
+/// A single-channel 8-bit image, row-major, top row first.
+///
+/// Pixels stay 8-bit at every resolution: the sums below are exact in integers and
+/// read a quarter of the memory floats would need, which is what limits full-size snaps.
 struct GrayImage {
     let width: Int
     let height: Int
-    var pixels: [Float]
+    let pixels: [UInt8]
 
-    /// Renders `image` as 8-bit grayscale at the given size, then converts to floats in 0...255.
-    init?(_ image: CGImage, width: Int? = nil, height: Int? = nil) {
-        let w = max(1, width ?? image.width)
-        let h = max(1, height ?? image.height)
+    init(width: Int, height: Int, pixels: [UInt8]) {
+        self.width = width
+        self.height = height
+        self.pixels = pixels
+    }
+
+    /// Decodes and converts `image` with vImage (much faster than drawing into a
+    /// gray CGContext, which runs a full color conversion every time).
+    init?(_ image: CGImage) {
+        guard let format = vImage_CGImageFormat(
+            bitsPerComponent: 8, bitsPerPixel: 8,
+            colorSpace: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)),
+            let buffer = try? vImage_Buffer(cgImage: image, format: format)
+        else { return nil }
+        defer { buffer.free() }
+        let w = Int(buffer.width), h = Int(buffer.height)
+        var bytes = [UInt8](repeating: 0, count: w * h)
+        let src = buffer.data.assumingMemoryBound(to: UInt8.self)
+        bytes.withUnsafeMutableBufferPointer { dst in
+            for y in 0..<h {
+                (dst.baseAddress! + y * w).update(from: src + y * buffer.rowBytes, count: w)
+            }
+        }
+        self.init(width: w, height: h, pixels: bytes)
+    }
+
+    /// Fallback for images vImage can't convert: draws `image` at the given size.
+    init?(drawing image: CGImage, width w: Int, height h: Int) {
         var bytes = [UInt8](repeating: 0, count: w * h)
         let ok = bytes.withUnsafeMutableBytes { buffer -> Bool in
             guard let ctx = CGContext(
@@ -31,24 +59,36 @@ struct GrayImage {
         }
         guard ok else { return nil }
         // CGContext memory is top row first for bitmap contexts.
-        var floats = [Float](repeating: 0, count: w * h)
-        vDSP.convertElements(of: bytes, to: &floats)
-        self.width = w
-        self.height = h
-        self.pixels = floats
+        self.init(width: w, height: h, pixels: bytes)
     }
 
-    /// Downscaled copy whose width is at most `maxWidth` (aspect preserved).
-    static func downscaled(_ image: CGImage, maxWidth: Int) -> (GrayImage, scale: Double)? {
-        let scale = min(1.0, Double(maxWidth) / Double(image.width))
-        let w = max(1, Int((Double(image.width) * scale).rounded()))
-        let h = max(1, Int((Double(image.height) * scale).rounded()))
-        guard let gray = GrayImage(image, width: w, height: h) else { return nil }
-        return (gray, Double(image.width) / Double(w))
+    /// Lanczos-resampled copy.
+    func scaled(width w: Int, height h: Int) -> GrayImage? {
+        var out = [UInt8](repeating: 0, count: w * h)
+        let error = pixels.withUnsafeBytes { src in
+            out.withUnsafeMutableBytes { dst in
+                // vImage only reads from the source buffer.
+                var s = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!),
+                                      height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
+                var d = vImage_Buffer(data: dst.baseAddress, height: vImagePixelCount(h),
+                                      width: vImagePixelCount(w), rowBytes: w)
+                return vImageScale_Planar8(&s, &d, nil, vImage_Flags(kvImageNoFlags))
+            }
+        }
+        return error == kvImageNoError ? GrayImage(width: w, height: h, pixels: out) : nil
     }
 
-    func row(_ y: Int) -> ArraySlice<Float> {
-        pixels[(y * width)..<((y + 1) * width)]
+    /// Cached grayscale rendering of `image` at the given size (full size by default).
+    /// The snap is converted to 8-bit gray once; smaller sizes are resampled from that.
+    static func cached(_ image: CGImage, width: Int? = nil, height: Int? = nil) -> GrayImage? {
+        let w = max(1, width ?? image.width)
+        let h = max(1, height ?? image.height)
+        return StitchCache.shared.value(for: image, key: "gray \(w)x\(h)", bytes: { $0.pixels.count }) {
+            if w == image.width && h == image.height {
+                return GrayImage(image) ?? GrayImage(drawing: image, width: w, height: h)
+            }
+            return cached(image)?.scaled(width: w, height: h) ?? GrayImage(drawing: image, width: w, height: h)
+        }
     }
 
     /// Mean absolute difference between row `y` of self and row `y2` of `other`,
@@ -57,32 +97,53 @@ struct GrayImage {
         let n = min(columns, width, other.width)
         return pixels.withUnsafeBufferPointer { a in
             other.pixels.withUnsafeBufferPointer { b in
-                var sum: Float = 0
-                let pa = a.baseAddress! + y * width
-                let pb = b.baseAddress! + y2 * other.width
-                for i in 0..<n { sum += abs(pa[i] - pb[i]) }
-                return sum / Float(max(n, 1))
+                let sum = PixelSums.absoluteDifference(a.baseAddress! + y * width, b.baseAddress! + y2 * other.width, n)
+                return Float(sum) / Float(max(n, 1))
             }
         }
     }
 
-    /// Standard deviation of row `y` over the first `columns` columns.
-    func rowDeviation(_ y: Int, columns: Int) -> Float {
-        rowDeviation(y, columns: 0..<min(columns, width))
-    }
-
     /// Standard deviation of row `y` over the given column range.
     func rowDeviation(_ y: Int, columns: Range<Int>) -> Float {
-        let cols = max(0, columns.lowerBound)..<min(width, columns.upperBound)
+        let cols = max(0, columns.lowerBound)..<max(0, min(width, columns.upperBound))
         let n = cols.count
         guard n > 0, y >= 0, y < height else { return 0 }
         return pixels.withUnsafeBufferPointer { p in
-            let buf = UnsafeBufferPointer(start: p.baseAddress! + y * width + cols.lowerBound, count: n)
-            let mean = vDSP.mean(buf)
-            var sq: Float = 0
-            for v in buf { sq += (v - mean) * (v - mean) }
-            return (sq / Float(max(n, 1))).squareRoot()
+            let (sum, squares) = PixelSums.sumAndSquares(p.baseAddress! + y * width + cols.lowerBound, n)
+            let mean = Double(sum) / Double(n)
+            return Float(max(0, Double(squares) / Double(n) - mean * mean).squareRoot())
         }
+    }
+}
+
+/// Integer sums over one row of pixels. A row's sum of products fits 32 bits up to
+/// 66,051 pixels, far wider than any screen, which lets the loops vectorize well.
+enum PixelSums {
+    typealias Row = UnsafePointer<UInt8>
+
+    @inline(__always)
+    static func dot(_ a: Row, _ b: Row, _ n: Int) -> UInt32 {
+        var sum: UInt32 = 0
+        for i in 0..<n { sum &+= UInt32(a[i]) &* UInt32(b[i]) }
+        return sum
+    }
+
+    @inline(__always)
+    static func sumAndSquares(_ a: Row, _ n: Int) -> (sum: UInt32, squares: UInt32) {
+        var sum: UInt32 = 0, squares: UInt32 = 0
+        for i in 0..<n {
+            let v = UInt32(a[i])
+            sum &+= v
+            squares &+= v &* v
+        }
+        return (sum, squares)
+    }
+
+    @inline(__always)
+    static func absoluteDifference(_ a: Row, _ b: Row, _ n: Int) -> UInt32 {
+        var sum: UInt32 = 0
+        for i in 0..<n { sum &+= UInt32(max(a[i], b[i]) &- min(a[i], b[i])) }
+        return sum
     }
 }
 
@@ -108,105 +169,28 @@ final class StitchCache: @unchecked Sendable {
     private let budget = 192 << 20
 
     func value<T>(for image: CGImage, key: String, bytes: (T) -> Int, make: () -> T?) -> T? {
-        lock.lock()
-        clock += 1
-        if let index = entries.firstIndex(where: { $0.image === image && $0.key == key }) {
-            entries[index].lastUse = clock
-            let value = entries[index].value as? T
-            lock.unlock()
-            return value
-        }
-        lock.unlock()
-
+        if let value: T = lock.withLock({ lookup(image, key) }) { return value }
         guard let value = make() else { return nil }
         let size = bytes(value)
-        lock.lock()
-        defer { lock.unlock() }
-        entries.append(Entry(image: image, key: key, value: value, bytes: size, lastUse: clock))
-        totalBytes += size
-        while totalBytes > budget, entries.count > 1,
-              let oldest = entries.indices.min(by: { entries[$0].lastUse < entries[$1].lastUse }) {
-            totalBytes -= entries[oldest].bytes
-            entries.remove(at: oldest)
-        }
-        return value
-    }
-}
-
-extension GrayImage {
-    /// Cached grayscale rendering of `image` at the given size (full size by default).
-    /// The snap is converted to 8-bit gray once; smaller sizes are resampled from that.
-    static func cached(_ image: CGImage, width: Int? = nil, height: Int? = nil) -> GrayImage? {
-        let w = max(1, width ?? image.width)
-        let h = max(1, height ?? image.height)
-        return StitchCache.shared.value(for: image, key: "gray \(w)x\(h)", bytes: { $0.pixels.count * 4 }) {
-            guard let base = Planar8.cached(image) else { return GrayImage(image, width: w, height: h) }
-            if w == base.width && h == base.height { return GrayImage(base) }
-            return base.scaled(width: w, height: h).map(GrayImage.init) ?? GrayImage(image, width: w, height: h)
-        }
-    }
-
-    init(_ planar: Planar8) {
-        var floats = [Float](repeating: 0, count: planar.bytes.count)
-        vDSP.convertElements(of: planar.bytes, to: &floats)
-        self.width = planar.width
-        self.height = planar.height
-        self.pixels = floats
-    }
-}
-
-/// 8-bit grayscale pixels, top row first.
-struct Planar8 {
-    let width: Int
-    let height: Int
-    var bytes: [UInt8]
-
-    /// Decodes and converts `image` with vImage (much faster than drawing into a
-    /// gray CGContext, which runs a full color conversion every time).
-    init?(_ image: CGImage) {
-        guard let format = vImage_CGImageFormat(
-            bitsPerComponent: 8, bitsPerPixel: 8,
-            colorSpace: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)),
-            let buffer = try? vImage_Buffer(cgImage: image, format: format)
-        else { return nil }
-        defer { buffer.free() }
-        let w = Int(buffer.width), h = Int(buffer.height)
-        var bytes = [UInt8](repeating: 0, count: w * h)
-        let src = buffer.data.assumingMemoryBound(to: UInt8.self)
-        bytes.withUnsafeMutableBufferPointer { dst in
-            for y in 0..<h {
-                (dst.baseAddress! + y * w).update(from: src + y * buffer.rowBytes, count: w)
+        return lock.withLock {
+            // Another thread may have made the same value in the meantime.
+            if let existing: T = lookup(image, key) { return existing }
+            entries.append(Entry(image: image, key: key, value: value, bytes: size, lastUse: clock))
+            totalBytes += size
+            while totalBytes > budget, entries.count > 1,
+                  let oldest = entries.indices.min(by: { entries[$0].lastUse < entries[$1].lastUse }) {
+                totalBytes -= entries[oldest].bytes
+                entries.remove(at: oldest)
             }
+            return value
         }
-        self.width = w
-        self.height = h
-        self.bytes = bytes
     }
 
-    init(width: Int, height: Int, bytes: [UInt8]) {
-        self.width = width
-        self.height = height
-        self.bytes = bytes
-    }
-
-    static func cached(_ image: CGImage) -> Planar8? {
-        StitchCache.shared.value(for: image, key: "planar8", bytes: { $0.bytes.count }) { Planar8(image) }
-    }
-
-    /// Lanczos-resampled copy.
-    func scaled(width w: Int, height h: Int) -> Planar8? {
-        var out = [UInt8](repeating: 0, count: w * h)
-        var source = bytes
-        let error = source.withUnsafeMutableBytes { src in
-            out.withUnsafeMutableBytes { dst in
-                var s = vImage_Buffer(data: src.baseAddress, height: vImagePixelCount(height),
-                                      width: vImagePixelCount(width), rowBytes: width)
-                var d = vImage_Buffer(data: dst.baseAddress, height: vImagePixelCount(h),
-                                      width: vImagePixelCount(w), rowBytes: w)
-                return vImageScale_Planar8(&s, &d, nil, vImage_Flags(kvImageNoFlags))
-            }
-        }
-        return error == kvImageNoError ? Planar8(width: w, height: h, bytes: out) : nil
+    /// Call with the lock held.
+    private func lookup<T>(_ image: CGImage, _ key: String) -> T? {
+        clock += 1
+        guard let index = entries.firstIndex(where: { $0.image === image && $0.key == key }) else { return nil }
+        entries[index].lastUse = clock
+        return entries[index].value as? T
     }
 }

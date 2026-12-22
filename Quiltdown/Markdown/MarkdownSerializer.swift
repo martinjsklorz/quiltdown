@@ -388,6 +388,8 @@ enum MarkdownSerializer {
     nonisolated(unsafe) private static let bulletItem = /^[•●▪◦○■□➢►▸‣–—*-]\s+(.+)$/
     nonisolated(unsafe) private static let loneMarker = /^(\(?\d{1,3}[.)]|[•●▪◦○■□➢►▸‣–—*-])$/
 
+    nonisolated(unsafe) private static let leadingMarker = /^(\(?\d{1,3}[.)]|[•●▪◦‣*–-])(\s|$)/
+
     /// Vision reports indented lists as tables with one filled cell per row, or with the
     /// numbers in their own column. A real table has several filled cells in most rows.
     private static func isRealTable(_ grid: [[String]]) -> Bool {
@@ -395,7 +397,7 @@ enum MarkdownSerializer {
         let multiCell = grid.filter { $0.filter { !$0.isEmpty }.count >= 2 }.count
         let markerRows = grid.filter { row in
             guard let first = row.first(where: { !$0.isEmpty }) else { return false }
-            return first.firstMatch(of: /^(\(?\d{1,3}[.)]|[•●▪◦‣*–-])(\s|$)/) != nil
+            return first.firstMatch(of: leadingMarker) != nil
         }.count
         return Double(multiCell) >= Double(grid.count) * 0.6 && Double(markerRows) < Double(grid.count) * 0.3
     }

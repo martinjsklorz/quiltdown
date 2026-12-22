@@ -9,28 +9,31 @@ enum DocumentAssembler {
     static func join(_ parts: [[MarkdownBlock]]) -> [MarkdownBlock] {
         var result: [MarkdownBlock] = []
         for part in parts {
-            result = joinSeam(result, part)
+            joinSeam(&result, part)
         }
         return demoteExtraTitles(result)
     }
 
-    static func joinSeam(_ previous: [MarkdownBlock], _ next: [MarkdownBlock]) -> [MarkdownBlock] {
-        guard !previous.isEmpty else { return next }
+    /// Appends `next` to `previous`. Only the end of `previous` is looked at, so the cost
+    /// of a seam does not grow with the document.
+    private static func joinSeam(_ previous: inout [MarkdownBlock], _ next: [MarkdownBlock]) {
+        guard !previous.isEmpty else {
+            previous = next
+            return
+        }
         var next = next
-        var previous = previous
+        defer { previous += next }
 
         // 1. Text repeated on both sides of the seam (the snaps overlapped in text, even
         //    if not in pixels). Compared line by line (paragraphs, headings, list items,
         //    table rows), so it matches even when each side was structured differently.
         //    The last line of `previous` and the first of `next` may be cut off at the
         //    snap edge, so one partial line on each side may be skipped.
-        let tail = lines(of: previous).suffix(maxRepeatedRun)
-        let head = lines(of: next).prefix(maxRepeatedRun)
-        if let overlap = repeatedRun(Array(tail), Array(head)) {
+        if let overlap = repeatedRun(lastLines(of: previous), firstLines(of: next)) {
             next = dropLeadingLines(next, count: overlap.skipNext + overlap.length)
             if overlap.skipPrevious > 0 {
                 // The partial line at the end of `previous` is shown in full in `next`.
-                previous = dropTrailingLine(previous)
+                dropTrailingLine(&previous)
             }
         }
         // 2. Continuations across the seam.
@@ -45,7 +48,7 @@ enum DocumentAssembler {
             }
             previous[previous.count - 1] = .list(ordered: ordered, start: start, items: items)
         }
-        guard let first = next.first, let last = previous.last else { return previous + next }
+        guard let first = next.first, let last = previous.last else { return }
 
         switch (last, first) {
         case let (.paragraph(a), .paragraph(b)):
@@ -71,14 +74,32 @@ enum DocumentAssembler {
         default:
             break
         }
-        return previous + next
     }
 
     private static let maxRepeatedRun = 60
 
     /// Comparable text lines of blocks: one per heading/paragraph, list item or table row.
-    private static func lines(of blocks: [MarkdownBlock]) -> [String] {
-        blocks.flatMap(lines(of:))
+    private static func firstLines(of blocks: [MarkdownBlock]) -> [String] {
+        var result: [String] = []
+        for block in blocks where result.count < maxRepeatedRun { result += lines(of: block) }
+        return Array(result.prefix(maxRepeatedRun))
+    }
+
+    private static func lastLines(of blocks: [MarkdownBlock]) -> [String] {
+        var count = 0
+        let start = blocks.lastIndex { block in
+            count += lineCount(block)
+            return count >= maxRepeatedRun
+        } ?? 0
+        return blocks[start...].flatMap(lines(of:)).suffix(maxRepeatedRun)
+    }
+
+    private static func lineCount(_ block: MarkdownBlock) -> Int {
+        switch block {
+        case .heading, .paragraph: return 1
+        case let .list(_, _, items): return items.count
+        case let .table(rows): return rows.count
+        }
     }
 
     private static func lines(of block: MarkdownBlock) -> [String] {
@@ -91,15 +112,35 @@ enum DocumentAssembler {
 
     /// List numbering is structure: "1. Daten" in a paragraph equals the list item "Daten".
     private static func stripListMarker(_ text: String) -> String {
-        text.replacingOccurrences(of: "^\\s*([•●▪◦‣*+–-]|\\d{1,3}[.)])\\s+", with: "", options: .regularExpression)
+        dropPrefix(listMarker, from: text) ?? text
+    }
+
+    private static let listMarker = prefixPattern("^\\s*([•●▪◦‣*+–-]|\\d{1,3}[.)])\\s+")
+    private static let orderedMarker = prefixPattern("^\\s*\\d{1,3}[.)]\\s+")
+    private static let bulletMarker = prefixPattern("^\\s*[•●▪◦‣*+–-]\\s+")
+
+    private static func prefixPattern(_ pattern: String) -> NSRegularExpression {
+        try! NSRegularExpression(pattern: pattern) // constant patterns
+    }
+
+    /// `text` without the list marker `pattern` matches, nil if it has none.
+    private static func dropPrefix(_ pattern: NSRegularExpression, from text: String) -> String? {
+        guard mayStartWithMarker(text),
+              let match = pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return nil }
+        return String(text[range.upperBound...])
+    }
+
+    /// Cheap check that spares most lines the regular expression.
+    private static func mayStartWithMarker(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first(where: { !$0.properties.isWhitespace }) else { return false }
+        return "•●▪◦‣*+–-".unicodeScalars.contains(first) || first.properties.generalCategory == .decimalNumber
     }
 
     /// The item text if `text` starts with a marker matching the list kind.
     private static func listItem(_ text: String, ordered: Bool) -> String? {
-        let pattern = ordered ? "^\\s*\\d{1,3}[.)]\\s+" : "^\\s*[•●▪◦‣*+–-]\\s+"
-        guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
-        let item = String(text[range.upperBound...])
-        return item.isEmpty ? nil : item
+        guard let item = dropPrefix(ordered ? orderedMarker : bulletMarker, from: text), !item.isEmpty else { return nil }
+        return item
     }
 
     /// Removes the first `count` lines from `blocks`, trimming a list or table that is
@@ -108,7 +149,7 @@ enum DocumentAssembler {
         var remaining = count
         var result = blocks[...]
         while remaining > 0, let first = result.first {
-            let n = lines(of: first).count
+            let n = lineCount(first)
             if n <= remaining {
                 result.removeFirst()
                 remaining -= n
@@ -127,24 +168,24 @@ enum DocumentAssembler {
         return Array(result)
     }
 
-    private static func dropTrailingLine(_ blocks: [MarkdownBlock]) -> [MarkdownBlock] {
-        var result = blocks
-        guard let last = result.last else { return result }
+    private static func dropTrailingLine(_ blocks: inout [MarkdownBlock]) {
+        guard let last = blocks.last else { return }
         switch last {
         case let .list(ordered, start, items) where items.count > 1:
-            result[result.count - 1] = .list(ordered: ordered, start: start, items: Array(items.dropLast()))
+            blocks[blocks.count - 1] = .list(ordered: ordered, start: start, items: Array(items.dropLast()))
         case let .table(rows) where rows.count > 1:
-            result[result.count - 1] = .table(rows: Array(rows.dropLast()))
+            blocks[blocks.count - 1] = .table(rows: Array(rows.dropLast()))
         default:
-            result.removeLast()
+            blocks.removeLast()
         }
-        return result
     }
 
     /// Finds the longest run of lines at the end of `previous` (optionally ignoring its
     /// last line) that matches the start of `next` (optionally ignoring its first line).
     private static func repeatedRun(_ previous: [String], _ next: [String])
         -> (length: Int, skipPrevious: Int, skipNext: Int)? {
+        let previousKeys = previous.map(TextJoiner.ComparisonKey.init)
+        let nextKeys = next.map(TextJoiner.ComparisonKey.init)
         var best: (length: Int, skipPrevious: Int, skipNext: Int)?
         for skipPrevious in 0...1 {
             for skipNext in 0...1 {
@@ -152,11 +193,11 @@ enum DocumentAssembler {
                 guard available >= 1 else { continue }
                 for k in stride(from: available, through: 1, by: -1) {
                     if let current = best, k <= current.length { break }
-                    let tail = previous[(previous.count - skipPrevious - k)..<(previous.count - skipPrevious)]
-                    let head = next[skipNext..<(skipNext + k)]
-                    guard zip(tail, head).allSatisfy({ TextJoiner.similarity($0, $1) >= 0.9 }) else { continue }
+                    let tail = previousKeys[(previous.count - skipPrevious - k)..<(previous.count - skipPrevious)]
+                    let head = nextKeys[skipNext..<(skipNext + k)]
+                    guard zip(tail, head).allSatisfy(TextJoiner.isSimilar) else { continue }
                     // A single short line (e.g. "Agenda") repeated on two slides is not proof of overlap.
-                    let characters = head.reduce(0) { $0 + TextJoiner.normalized($1).count }
+                    let characters = head.reduce(0) { $0 + $1.count }
                     let substantial = (k > 1 && characters >= 12) || characters >= 20
                     // A skipped edge line must be a cut-off piece of its full version on the
                     // other side: the line right after the run in `next`, or right before it in `previous`.
@@ -196,11 +237,10 @@ enum DocumentAssembler {
     private static func mergeRuns<T>(_ a: [T], _ b: [T], text: (T) -> String) -> [T] {
         let maxK = min(a.count, b.count)
         guard maxK > 0 else { return a + b }
+        let keysA = a.suffix(maxK).map { TextJoiner.ComparisonKey(text($0)) }
+        let keysB = b.prefix(maxK).map { TextJoiner.ComparisonKey(text($0)) }
         for k in stride(from: maxK, through: 1, by: -1) {
-            let same = zip(a.suffix(k), b.prefix(k)).allSatisfy {
-                TextJoiner.similarity(text($0), text($1)) >= 0.9
-            }
-            if same { return a + b.dropFirst(k) }
+            if zip(keysA.suffix(k), keysB.prefix(k)).allSatisfy(TextJoiner.isSimilar) { return a + b.dropFirst(k) }
         }
         return a + b
     }
@@ -211,11 +251,10 @@ enum DocumentAssembler {
         let wb = b.split(separator: " ").map(String.init)
         let maxM = min(wa.count, wb.count, 80)
         guard maxM >= 6 else { return b }
+        let endOfA = wa.suffix(maxM).map(TextJoiner.normalized)
+        let startOfB = wb.prefix(maxM).map(TextJoiner.normalized)
         for m in stride(from: maxM, through: 6, by: -1) {
-            let same = zip(wa.suffix(m), wb.prefix(m)).allSatisfy {
-                TextJoiner.normalized($0) == TextJoiner.normalized($1)
-            }
-            if same { return wb.dropFirst(m).joined(separator: " ") }
+            if endOfA.suffix(m) == startOfB.prefix(m) { return wb.dropFirst(m).joined(separator: " ") }
         }
         return b
     }

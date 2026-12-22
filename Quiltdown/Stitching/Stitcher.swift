@@ -1,4 +1,3 @@
-import Accelerate
 import CoreGraphics
 
 enum NoOverlapReason: Equatable {
@@ -103,8 +102,8 @@ enum Stitcher {
         let colsCoarse = cw - scrollbarCoarse
         let (hdrC, ftrC) = stickyBands(ga, gb, columns: colsCoarse, tolerance: 2.5)
 
-        let A = Block.cached(a, ga, columns: colsCoarse)
-        let B = Block.cached(b, gb, columns: colsCoarse)
+        let sumsA = RowSums.cached(a, ga, columns: colsCoarse)
+        let sumsB = RowSums.cached(b, gb, columns: colsCoarse)
         let minOverlapCoarse = max(3, Int((Double(minOverlapPixels) / scale).rounded(.up)))
 
         var candidates: [(d: Int, score: Double, length: Int)] = []
@@ -114,7 +113,7 @@ enum Stitcher {
                 let r1 = min(chb - ftrC, cha - ftrC - d)
                 let length = r1 - r0
                 guard length >= minOverlapCoarse else { continue }
-                guard let score = ncc(A, rowA: r0 + d, B, rowB: r0, rows: length) else { continue }
+                guard let score = ncc(ga, sumsA, rowA: r0 + d, gb, sumsB, rowB: r0, rows: length) else { continue }
                 candidates.append((d, score, length))
             }
         }
@@ -138,27 +137,35 @@ enum Stitcher {
         let scrollbarFull = min(width / 5, 32)
         let colsFull = width - scrollbarFull
         let (hdr, ftr) = stickyBands(fa, fb, columns: colsFull, tolerance: 1.5)
-        let FA = Block.cached(a, fa, columns: colsFull)
-        let FB = Block.cached(b, fb, columns: colsFull)
+        let fullSumsA = RowSums.cached(a, fa, columns: colsFull)
+        let fullSumsB = RowSums.cached(b, fb, columns: colsFull)
         let radius = Int(scale.rounded(.up)) + 2
 
-        var refined: (d: Int, score: Double, length: Int)?
+        // Every offset is scored on a sample of the rows; only those near the best are
+        // scored on all of them. A row off costs far more than the sampling error.
+        var screened: [(d: Int, length: Int, score: Double?)] = []
         var tested = Set<Int>()
         for peak in peaks {
             let center = Int((Double(peak.d) * scale).rounded())
             for d in max(1, center - radius)...max(1, center + radius) where tested.insert(d).inserted {
-                let r0 = hdr
-                let r1 = min(b.height - ftr, a.height - ftr - d)
-                guard r1 - r0 >= minOverlapPixels else { continue }
-                guard let score = ncc(FA, rowA: r0 + d, FB, rowB: r0, rows: r1 - r0) else { continue }
-                if let current = refined {
-                    // Near-ties: prefer the larger overlap (users rarely scroll past the visible area).
-                    if score > current.score + 0.0005 || (score > current.score - 0.0005 && r1 - r0 > current.length) {
-                        refined = (d, score, r1 - r0)
-                    }
-                } else {
-                    refined = (d, score, r1 - r0)
+                let length = min(b.height - ftr, a.height - ftr - d) - hdr
+                guard length >= minOverlapPixels else { continue }
+                screened.append((d, length, ncc(fa, fullSumsA, rowA: hdr + d, fb, fullSumsB, rowB: hdr,
+                                                rows: length, rowStride: sampleStride(rows: length))))
+            }
+        }
+        let bestScreened = screened.compactMap(\.score).max() ?? 0
+
+        var refined: (d: Int, score: Double, length: Int)?
+        for (d, length, sampled) in screened where (sampled ?? 1) >= bestScreened - screeningMargin {
+            guard let score = ncc(fa, fullSumsA, rowA: hdr + d, fb, fullSumsB, rowB: hdr, rows: length) else { continue }
+            if let current = refined {
+                // Near-ties: prefer the larger overlap (users rarely scroll past the visible area).
+                if score > current.score + 0.0005 || (score > current.score - 0.0005 && length > current.length) {
+                    refined = (d, score, length)
                 }
+            } else {
+                refined = (d, score, length)
             }
         }
         guard let final = refined else { return .noOverlap(.notEnoughContent) }
@@ -174,8 +181,8 @@ enum Stitcher {
         if searchRadius > 0 {
             search: for delta in 0...searchRadius {
                 for candidate in [midB + delta, midB - delta] where candidate > overlapTopB && candidate < overlapBottomB {
-                    if fb.rowDeviation(candidate, columns: colsFull) < 2.0,
-                       fa.rowDeviation(candidate + d, columns: colsFull) < 2.0 {
+                    if fb.rowDeviation(candidate, columns: 0..<colsFull) < 2.0,
+                       fa.rowDeviation(candidate + d, columns: 0..<colsFull) < 2.0 {
                         cutB = candidate
                         break search
                     }
@@ -202,95 +209,84 @@ enum Stitcher {
         return (header, footer)
     }
 
-    /// Image cropped to `columns` columns, with per-row sums for fast mean/variance.
-    private struct Block {
+    /// Row step for comparing `rows` rows approximately: about 100 sampled rows are enough
+    /// to rank offsets, so tall overlaps are not read in full for every candidate.
+    static func sampleStride(rows: Int) -> Int { max(1, min(8, rows / 96)) }
+    /// How far below the best sampled score an offset may be and still be scored in full.
+    private static let screeningMargin = 0.05
+
+    /// Prefix sums over the rows of an image's first `columns` columns, for fast mean/variance.
+    private struct RowSums {
         let columns: Int
-        let rows: Int
-        let data: [Float]
-        let rowSum: [Double]   // prefix sums, count rows + 1
-        let rowSqSum: [Double]
+        let sum: [Int]      // count rows + 1
+        let squares: [Int]
 
         init(_ image: GrayImage, columns: Int) {
-            let cols = min(columns, image.width)
-            var data = [Float](repeating: 0, count: cols * image.height)
-            var sum = [Double](repeating: 0, count: image.height + 1)
-            var sq = [Double](repeating: 0, count: image.height + 1)
-            image.pixels.withUnsafeBufferPointer { src in
-                data.withUnsafeMutableBufferPointer { dst in
-                    for y in 0..<image.height {
-                        let s = UnsafeBufferPointer(start: src.baseAddress! + y * image.width, count: cols)
-                        let dRow = UnsafeMutableBufferPointer(start: dst.baseAddress! + y * cols, count: cols)
-                        _ = dRow.initialize(from: s)
-                        sum[y + 1] = sum[y] + Double(vDSP.sum(s))
-                        sq[y + 1] = sq[y] + Double(vDSP.sumOfSquares(s))
-                    }
+            var sum = [Int](repeating: 0, count: image.height + 1)
+            var squares = sum
+            image.pixels.withUnsafeBufferPointer { p in
+                for y in 0..<image.height {
+                    let row = PixelSums.sumAndSquares(p.baseAddress! + y * image.width, columns)
+                    sum[y + 1] = sum[y] + Int(row.sum)
+                    squares[y + 1] = squares[y] + Int(row.squares)
                 }
             }
-            self.columns = cols
-            self.rows = image.height
-            self.data = data
-            self.rowSum = sum
-            self.rowSqSum = sq
+            self.columns = columns
+            self.sum = sum
+            self.squares = squares
         }
 
-        static func cached(_ source: CGImage, _ image: GrayImage, columns: Int) -> Block {
-            StitchCache.shared.value(for: source, key: "block \(image.width)x\(image.height) \(columns)",
-                                     bytes: { $0.data.count * 4 }) { Block(image, columns: columns) }
-                ?? Block(image, columns: columns)
+        /// `columns` must not exceed the image width.
+        static func cached(_ source: CGImage, _ image: GrayImage, columns: Int) -> RowSums {
+            StitchCache.shared.value(for: source, key: "sums \(image.width)x\(image.height) \(columns)",
+                                     bytes: { $0.sum.count * 16 }) { RowSums(image, columns: columns) }
+                ?? RowSums(image, columns: columns)
         }
     }
 
-    /// Normalized cross-correlation between `rows` rows of A starting at `rowA` and of B at `rowB`.
-    /// Returns nil when either region is (nearly) uniform.
-    private static func ncc(_ a: Block, rowA: Int, _ b: Block, rowB: Int, rows: Int) -> Double? {
-        let cols = min(a.columns, b.columns)
-        guard rows > 0, rowA + rows <= a.rows, rowB + rows <= b.rows else { return nil }
-        let n = Double(rows * cols)
-
-        let sumA: Double, sqA: Double, sumB: Double, sqB: Double
-        if a.columns == cols && b.columns == cols {
-            sumA = a.rowSum[rowA + rows] - a.rowSum[rowA]
-            sqA = a.rowSqSum[rowA + rows] - a.rowSqSum[rowA]
-            sumB = b.rowSum[rowB + rows] - b.rowSum[rowB]
-            sqB = b.rowSqSum[rowB + rows] - b.rowSqSum[rowB]
+    /// Normalized cross-correlation between `rows` rows of A starting at `rowA` and of B at
+    /// `rowB`, reading every `rowStride`-th row. Returns nil when either region is (nearly) uniform.
+    private static func ncc(_ a: GrayImage, _ sumsA: RowSums, rowA: Int, _ b: GrayImage, _ sumsB: RowSums, rowB: Int,
+                            rows: Int, rowStride: Int = 1) -> Double? {
+        let cols = sumsA.columns
+        guard rows > 0, rowA + rows <= a.height, rowB + rows <= b.height else { return nil }
+        var totals = PairTotals()
+        a.pixels.withUnsafeBufferPointer { pa in
+            b.pixels.withUnsafeBufferPointer { pb in
+                for r in stride(from: 0, to: rows, by: rowStride) {
+                    totals.dot += Int(PixelSums.dot(pa.baseAddress! + (rowA + r) * a.width,
+                                                    pb.baseAddress! + (rowB + r) * b.width, cols))
+                }
+            }
+        }
+        if rowStride == 1 {
+            totals.sumA = sumsA.sum[rowA + rows] - sumsA.sum[rowA]
+            totals.squaresA = sumsA.squares[rowA + rows] - sumsA.squares[rowA]
+            totals.sumB = sumsB.sum[rowB + rows] - sumsB.sum[rowB]
+            totals.squaresB = sumsB.squares[rowB + rows] - sumsB.squares[rowB]
         } else {
-            // Widths differ by a few pixels: compute on the shared columns row by row.
-            var sa = 0.0, qa = 0.0, sb = 0.0, qb = 0.0
-            a.data.withUnsafeBufferPointer { pa in
-                b.data.withUnsafeBufferPointer { pb in
-                    for r in 0..<rows {
-                        let ra = UnsafeBufferPointer(start: pa.baseAddress! + (rowA + r) * a.columns, count: cols)
-                        let rb = UnsafeBufferPointer(start: pb.baseAddress! + (rowB + r) * b.columns, count: cols)
-                        sa += Double(vDSP.sum(ra)); qa += Double(vDSP.sumOfSquares(ra))
-                        sb += Double(vDSP.sum(rb)); qb += Double(vDSP.sumOfSquares(rb))
-                    }
-                }
-            }
-            sumA = sa; sqA = qa; sumB = sb; sqB = qb
-        }
-
-        let varA = sqA - sumA * sumA / n
-        let varB = sqB - sumB * sumB / n
-        // Require some texture: mean squared deviation of at least ~4 gray levels².
-        guard varA > 4 * n, varB > 4 * n else { return nil }
-
-        var dot = 0.0
-        a.data.withUnsafeBufferPointer { pa in
-            b.data.withUnsafeBufferPointer { pb in
-                if a.columns == cols && b.columns == cols {
-                    let ra = UnsafeBufferPointer(start: pa.baseAddress! + rowA * cols, count: rows * cols)
-                    let rb = UnsafeBufferPointer(start: pb.baseAddress! + rowB * cols, count: rows * cols)
-                    dot = Double(vDSP.dot(ra, rb))
-                } else {
-                    for r in 0..<rows {
-                        let ra = UnsafeBufferPointer(start: pa.baseAddress! + (rowA + r) * a.columns, count: cols)
-                        let rb = UnsafeBufferPointer(start: pb.baseAddress! + (rowB + r) * b.columns, count: cols)
-                        dot += Double(vDSP.dot(ra, rb))
-                    }
-                }
+            for r in stride(from: 0, to: rows, by: rowStride) {
+                totals.sumA += sumsA.sum[rowA + r + 1] - sumsA.sum[rowA + r]
+                totals.squaresA += sumsA.squares[rowA + r + 1] - sumsA.squares[rowA + r]
+                totals.sumB += sumsB.sum[rowB + r + 1] - sumsB.sum[rowB + r]
+                totals.squaresB += sumsB.squares[rowB + r + 1] - sumsB.squares[rowB + r]
             }
         }
-        let cov = dot - sumA * sumB / n
-        return cov / (varA * varB).squareRoot()
+        return totals.correlation(count: cols * ((rows + rowStride - 1) / rowStride))
+    }
+
+    /// Sums over two equally sized regions.
+    struct PairTotals {
+        var sumA = 0, squaresA = 0, sumB = 0, squaresB = 0, dot = 0
+
+        /// Normalized cross-correlation over `count` pixels; nil when either region is
+        /// (nearly) uniform: a mean squared deviation of at least ~4 gray levels² is required.
+        func correlation(count: Int) -> Double? {
+            let n = Double(count)
+            let varA = Double(squaresA) - Double(sumA) * Double(sumA) / n
+            let varB = Double(squaresB) - Double(sumB) * Double(sumB) / n
+            guard varA > 4 * n, varB > 4 * n else { return nil }
+            return (Double(dot) - Double(sumA) * Double(sumB) / n) / (varA * varB).squareRoot()
+        }
     }
 }

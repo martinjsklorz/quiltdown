@@ -176,23 +176,23 @@ enum Stitcher {
         let overlapTopB = hdr
         let overlapBottomB = min(b.height - ftr, a.height - ftr - d)
         let midB = (overlapTopB + overlapBottomB) / 2
-        var cutB = midB
-        let searchRadius = (overlapBottomB - overlapTopB) / 2 - 1
-        if searchRadius > 0 {
-            search: for delta in 0...searchRadius {
-                for candidate in [midB + delta, midB - delta] where candidate > overlapTopB && candidate < overlapBottomB {
-                    if fb.rowDeviation(candidate, columns: 0..<colsFull) < 2.0,
-                       fa.rowDeviation(candidate + d, columns: 0..<colsFull) < 2.0 {
-                        cutB = candidate
-                        break search
-                    }
-                }
-            }
+        let cutB = whitespaceRow(near: midB, in: overlapTopB + 1..<max(overlapTopB + 2, overlapBottomB)) {
+            max(fb.rowDeviation($0, columns: 0..<colsFull), fa.rowDeviation($0 + d, columns: 0..<colsFull))
         }
         return .stitched(StitchMatch(offset: d, cutInPrevious: cutB + d, cutInCurrent: cutB, confidence: final.score))
     }
 
     // MARK: - Helpers
+
+    /// The emptiest row nearest to `target`. Rows are rarely completely blank when something
+    /// runs down beside the text (a table border, a quote bar, a sidebar edge), so the
+    /// emptiest rows of the overlap set the scale.
+    static func whitespaceRow(near target: Int, in rows: Range<Int>, deviation: (Int) -> Float) -> Int {
+        guard !rows.isEmpty else { return target }
+        let deviations = rows.map(deviation)
+        let limit = max(2, (deviations.min() ?? 0) * 1.02 + 0.1)
+        return zip(rows, deviations).filter { $0.1 <= limit }.map(\.0).min { abs($0 - target) < abs($1 - target) } ?? target
+    }
 
     /// Rows identical at the same position in both images: sticky header (top) and footer (bottom).
     private static func stickyBands(_ a: GrayImage, _ b: GrayImage, columns: Int, tolerance: Float) -> (Int, Int) {
@@ -251,9 +251,12 @@ enum Stitcher {
         let cols = sumsA.columns
         guard rows > 0, rowA + rows <= a.height, rowB + rows <= b.height else { return nil }
         var totals = PairTotals()
+        var columnsA = [UInt32](repeating: 0, count: cols), columnsB = columnsA
         a.pixels.withUnsafeBufferPointer { pa in
             b.pixels.withUnsafeBufferPointer { pb in
                 for r in stride(from: 0, to: rows, by: rowStride) {
+                    PixelSums.add(pa.baseAddress! + (rowA + r) * a.width, to: &columnsA)
+                    PixelSums.add(pb.baseAddress! + (rowB + r) * b.width, to: &columnsB)
                     totals.dot += Int(PixelSums.dot(pa.baseAddress! + (rowA + r) * a.width,
                                                     pb.baseAddress! + (rowB + r) * b.width, cols))
                 }
@@ -272,7 +275,7 @@ enum Stitcher {
                 totals.squaresB += sumsB.squares[rowB + r + 1] - sumsB.squares[rowB + r]
             }
         }
-        return totals.correlation(count: cols * ((rows + rowStride - 1) / rowStride))
+        return totals.correlation(columnsA: columnsA, columnsB: columnsB, rows: (rows + rowStride - 1) / rowStride)
     }
 
     /// Sums over two equally sized regions.
@@ -281,12 +284,18 @@ enum Stitcher {
 
         /// Normalized cross-correlation over `count` pixels; nil when either region is
         /// (nearly) uniform: a mean squared deviation of at least ~4 gray levels² is required.
-        func correlation(count: Int) -> Double? {
-            let n = Double(count)
-            let varA = Double(squaresA) - Double(sumA) * Double(sumA) / n
-            let varB = Double(squaresB) - Double(sumB) * Double(sumB) / n
+        /// Each column's own mean is removed first: a sidebar or page frame has the same
+        /// columns at every offset and would otherwise make unrelated content look alike.
+        func correlation(columnsA: [UInt32], columnsB: [UInt32], rows: Int) -> Double? {
+            let n = Double(rows * columnsA.count)
+            var a = 0.0, b = 0.0, ab = 0.0
+            for i in columnsA.indices {
+                let x = Double(columnsA[i]), y = Double(columnsB[i])
+                a += x * x; b += y * y; ab += x * y
+            }
+            let varA = Double(squaresA) - a / Double(rows), varB = Double(squaresB) - b / Double(rows)
             guard varA > 4 * n, varB > 4 * n else { return nil }
-            return (Double(dot) - Double(sumA) * Double(sumB) / n) / (varA * varB).squareRoot()
+            return (Double(dot) - ab / Double(rows)) / (varA * varB).squareRoot()
         }
     }
 }

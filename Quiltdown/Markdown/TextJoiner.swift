@@ -110,6 +110,11 @@ enum TextJoiner {
 
         fileprivate let characters: Characters
         fileprivate let numbers: String
+        fileprivate let words: [String]
+        /// "✓" and "✗" differ although normalization drops both.
+        fileprivate let symbols: String
+        /// Set when normalization drops most of the text ("C#", "✓"): compared as written.
+        fileprivate let exact: String?
 
         /// Number of normalized characters.
         var count: Int {
@@ -123,6 +128,12 @@ enum TextJoiner {
             characters = TextJoiner.normalizedLatin(text).map(Characters.latin)
                 ?? .other(Array(TextJoiner.normalized(text)))
             numbers = TextJoiner.numbers(in: text)
+            words = text.lowercased().split(separator: " ").map { TextJoiner.normalized(String($0)) }.filter { !$0.isEmpty }
+            let raw = text.filter { !$0.isWhitespace }
+            symbols = String(String.UnicodeScalarView(text.unicodeScalars.filter {
+                [.otherSymbol, .mathSymbol].contains($0.properties.generalCategory)
+            }))
+            exact = TextJoiner.normalized(text).count < 4 ? raw : nil
         }
 
         fileprivate var asCharacters: [Character] {
@@ -141,7 +152,12 @@ enum TextJoiner {
     }
 
     static func isSimilar(_ a: ComparisonKey, _ b: ComparisonKey) -> Bool {
-        similarity(a, b, atLeast: 0.9) >= 0.9
+        guard a.symbols == b.symbols, similarity(a, b, atLeast: 0.9) >= 0.9 else { return false }
+        if a.exact != nil || b.exact != nil { return a.exact == b.exact }
+        // A word that is longer or shorter by two letters is another word ("deaktiviert",
+        // "unsupported"), not a misread one.
+        guard a.words.count == b.words.count else { return true }
+        return zip(a.words, b.words).allSatisfy { abs($0.count - $1.count) < 2 }
     }
 
     /// The similarity, or 0 as soon as it is known to be below `minimum`.

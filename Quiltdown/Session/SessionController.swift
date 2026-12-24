@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import SwiftUI
 
 /// A transient status line for the notch and menu bar.
 struct StatusMessage: Equatable, Identifiable {
@@ -21,11 +22,12 @@ struct StatusMessage: Equatable, Identifiable {
 ///    background (the last snap speculatively; redone only if a new snap changes it).
 ///
 /// The finish hotkey then only waits for whatever is still running, joins the per-snap
-/// text (removing duplicates at every seam) and writes the note.
+/// text (removing duplicates at every seam) and writes the note. The finished session is
+/// kept in memory until the next one starts, so it can be reopened.
 @MainActor
 @Observable
 final class SessionController {
-    enum Output { case note, clipboard }
+    enum Output { case note, markdown, richText }
 
     private(set) var snaps: [Snap] = []
     private(set) var isProcessing = false
@@ -38,11 +40,18 @@ final class SessionController {
 
     var snapCount: Int { snaps.count }
     var stitchedCount: Int { snaps.filter { $0.status.isStitched }.count }
-    var pageCount: Int { snaps.filter { !$0.status.isStitched }.count }
+    var pageCount: Int { snaps.filter { $0.status.startsPage }.count }
     var scannedCount: Int { snaps.filter { $0.ocr != nil }.count }
     var hasSession: Bool { !snaps.isEmpty }
     /// Background work (OCR or cleanup) is still running.
     var isScanning: Bool { scannedCount < snapCount || pendingCleanups > 0 }
+    /// A snap's place on the pages is still being looked for.
+    var isMatching: Bool { snaps.contains { $0.status == .checking } }
+    /// The last error, until something else is tried: unlike `message` it does not time out.
+    private(set) var lastError: String?
+    /// macOS blocks Quiltdown from reading the clipboard.
+    private(set) var isClipboardDenied = false
+    var canRestore: Bool { snaps.isEmpty && !isProcessing && archive != nil }
     /// The latest snap did not overlap the previous one.
     var lastSnapWarning: NoOverlapReason? {
         guard let id = newestSnapID, let snap = snaps.first(where: { $0.id == id }), snap.placement != nil else { return nil }
@@ -56,6 +65,13 @@ final class SessionController {
     @ObservationIgnored private var pendingChecks = 0
     /// Stitch results by (upper, lower) snap pair.
     @ObservationIgnored private var pairCache: [PairKey: StitchOutcome] = [:]
+    /// Where the text of two stitched snaps is cut, as rows of each.
+    @ObservationIgnored private var seams: [PairKey: Seam] = [:]
+    /// The session that was finished or discarded last.
+    private var archive: Archive?
+    /// Snaps that arrived while a finished session was being written.
+    @ObservationIgnored private var queuedSnaps: [SnapImage] = []
+    @ObservationIgnored private var acceptsSnaps = true
     /// Bumped when the session is cleared, so stale background results are dropped.
     @ObservationIgnored private var generation = 0
     /// How many recent snaps a new snap is compared with, newest first.
@@ -75,7 +91,7 @@ final class SessionController {
     @ObservationIgnored private var messageTask: Task<Void, Never>?
 
     init() {
-        monitor.onImage = { [weak self] image, hash in self?.addSnap(image, hash: hash) }
+        monitor.onImage = { [weak self] image in self?.addSnap(image) }
         HotKeyManager.shared.handler = { [weak self] action in self?.perform(action) }
     }
 
@@ -84,9 +100,22 @@ final class SessionController {
     func startMonitoring() {
         monitor.start()
         isMonitoring = true
-        if monitor.accessBehavior == .alwaysDeny {
-            show(.error, "Clipboard access is denied for Quiltdown in System Settings", for: 6)
+        updateClipboardAccess()
+        if isClipboardDenied {
+            show(.error, "Allow clipboard access: System Settings › Privacy & Security", for: 6)
         }
+    }
+
+    /// Clipboard access can change in System Settings at any time.
+    func updateClipboardAccess() {
+        let isDenied = monitor.accessBehavior == .alwaysDeny
+        if isDenied != isClipboardDenied { isClipboardDenied = isDenied }
+    }
+
+    func welcome() {
+        guard !preferences.didWelcome, !isClipboardDenied else { return }
+        preferences.didWelcome = true
+        show(.info, "Ready · snap with ⌃⇧⌘4", for: 6)
     }
 
     func toggleMonitoring() {
@@ -96,7 +125,7 @@ final class SessionController {
             show(.info, "Monitoring paused")
         } else {
             startMonitoring()
-            show(.info, "Monitoring resumed")
+            if !isClipboardDenied { show(.info, "Monitoring resumed") }
         }
     }
 
@@ -105,7 +134,8 @@ final class SessionController {
     func perform(_ action: HotKeyAction) {
         switch action {
         case .createNote: finish(.note)
-        case .copyMarkdown: finish(.clipboard)
+        case .copyMarkdown: finish(.markdown)
+        case .copyRichText: finish(.richText)
         case .copyImage: copyImage()
         case .removeLastSnap: removeLastSnap()
         case .discardSession: discardSession()
@@ -114,19 +144,45 @@ final class SessionController {
 
     // MARK: Snaps (FR5–FR7)
 
-    private func addSnap(_ image: CGImage, hash: PerceptualHash?) {
-        guard !isProcessing else {
-            show(.warning, "Busy · snap ignored")
+    /// Adds image files as snaps, oldest first.
+    func addImages(_ urls: [URL]) {
+        func created(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        let dated: [(url: URL, date: Date)] = urls.map { ($0, created($0)) }
+        let sorted = dated.sorted { a, b in
+            if a.date != b.date { return a.date < b.date }
+            return a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent) == .orderedAscending
+        }
+        Task {
+            var unreadable = 0
+            for (url, _) in sorted {
+                if let image = await Task.detached(priority: .userInitiated, operation: { SnapImage(url: url) }).value {
+                    addSnap(image)
+                } else {
+                    unreadable += 1
+                }
+            }
+            if unreadable > 0 { show(.error, "\(unreadable) of \(sorted.count) images could not be read", for: 4) }
+        }
+    }
+
+    private func addSnap(_ snapImage: SnapImage) {
+        guard acceptsSnaps else {
+            queuedSnaps.append(snapImage)
             return
         }
+        let (image, hash) = (snapImage.image, snapImage.hash)
         let newestIndex = newestSnapID.flatMap { id in snaps.firstIndex { $0.id == id } }
         if let hash, let newestIndex, let previous = snaps[newestIndex].hash, hash.isDuplicate(of: previous) {
             show(.warning, "Duplicate · dropped")
             return
         }
 
-        var snap = Snap(image: image, hash: hash)
+        var snap = Snap(image: image, hash: hash, thumbnail: snapImage.thumbnail)
         if snaps.isEmpty {
+            archive = nil
+            lastError = nil
             snap.status = .first
             snap.placement = Placement(page: 0, y: 0, x: 0)
             snaps.append(snap)
@@ -145,18 +201,23 @@ final class SessionController {
         let previous = ocrChain
         let id = snap.id
         let image = snap.image
+        let gen = generation
         let task = Task { [weak self] in
             await previous?.value
-            guard let self else { return }
-            defer { self.ocrTasks[id] = nil } // always deregister, or finish() would wait forever
+            guard let self, gen == self.generation else { return }
+            defer { if gen == self.generation { self.ocrTasks[id] = nil } } // or finish() would wait forever
             guard self.snaps.contains(where: { $0.id == id }) else { return }
             let result = await Task.detached(priority: .userInitiated) {
                 try? await DocumentRecognizer.recognizePositioned(image)
             }.value
-            guard let index = self.snaps.firstIndex(where: { $0.id == id }) else { return }
+            guard gen == self.generation, let index = self.snaps.firstIndex(where: { $0.id == id }) else { return }
             self.snaps[index].ocr = result ?? []
             self.snaps[index].ocrFailed = result == nil
-            if result == nil { self.show(.error, "Snap \(index + 1) unreadable", for: 4) }
+            if result == nil {
+                self.show(.error, "Snap \(index + 1) could not be read", for: 4)
+            } else if result!.isEmpty {
+                self.show(.warning, "No text in snap \(index + 1)", for: 4)
+            }
             self.scheduleCleanups()
         }
         ocrTasks[id] = task
@@ -216,6 +277,8 @@ final class SessionController {
             guard gen == session.generation, id == session.newestSnapID else { return }
             if let reason = session.lastSnapWarning {
                 session.show(.warning, reason.shortMessage, for: 3)
+            } else if session.snaps.first(where: { $0.id == id })?.status == .covered {
+                session.show(.info, "Already captured", for: 2)
             } else {
                 session.show(.success, found.neighbor?.isAbove == true ? "Stitched above" : "Stitched", for: 1.2)
             }
@@ -231,9 +294,10 @@ final class SessionController {
     /// predecessor (computing missing pairs, e.g. when a snap landed between two others).
     private func updateOrder(_ gen: Int) async {
         sortSnaps()
+        let covered = Snap.coveredIDs(in: snaps)
+        let visible = snaps.filter { !covered.contains($0.id) }
         var missing: [(key: PairKey, upper: CGImage, lower: CGImage)] = []
-        for index in snaps.indices.dropFirst() {
-            let (upper, lower) = (snaps[index - 1], snaps[index])
+        for (upper, lower) in zip(visible, visible.dropFirst()) {
             guard let page = lower.placement?.page, upper.placement?.page == page else { continue }
             let key = PairKey(upper: upper.id, lower: lower.id)
             if pairCache[key] == nil { missing.append((key, upper.image, lower.image)) }
@@ -265,16 +329,20 @@ final class SessionController {
     }
 
     private func applyStatuses() {
+        let covered = Snap.coveredIDs(in: snaps)
+        var upper: Snap?
         for index in snaps.indices {
             let snap = snaps[index]
             let status: Snap.Status
-            if let placement = snap.placement {
-                if index == 0 {
+            if covered.contains(snap.id) {
+                status = .covered
+            } else if let placement = snap.placement {
+                if upper == nil {
                     status = .first
-                } else if snaps[index - 1].placement?.page != placement.page {
+                } else if upper?.placement?.page != placement.page {
                     status = .newPage(snap.pageReason ?? .lowConfidence(0))
                 } else {
-                    switch pairCache[PairKey(upper: snaps[index - 1].id, lower: snap.id)] {
+                    switch pairCache[PairKey(upper: upper!.id, lower: snap.id)] {
                     case let .stitched(match)?: status = .stitched(match)
                     case let .noOverlap(reason)?: status = .newPage(reason)
                     case nil: status = .checking // a later reorder fills it in
@@ -284,6 +352,7 @@ final class SessionController {
                 status = .checking
             }
             if snaps[index].status != status { snaps[index].status = status }
+            if status != .covered { upper = snap }
         }
     }
 
@@ -294,19 +363,57 @@ final class SessionController {
 
     /// Removes the most recently captured snap (which may sit anywhere in reading order).
     func removeLastSnap() {
-        guard !isProcessing, let id = newestSnapID, let index = snaps.firstIndex(where: { $0.id == id }) else { return }
+        Task {
+            await monitor.flush() // the last snap may still be on its way
+            guard !isProcessing else { return }
+            guard let id = newestSnapID else { return show(.warning, Self.noSnaps) }
+            removeSnap(id)
+        }
+    }
+
+    func removeSnap(_ id: UUID) {
+        guard !isProcessing, let index = snaps.firstIndex(where: { $0.id == id }) else { return }
+        guard snaps.count > 1 else { return discardSession() }
+        let isNewest = id == newestSnapID
         snaps.remove(at: index)
         applyStatuses()
         scheduleReorder() // the snap after it now follows a different one
-        show(.info, snaps.isEmpty ? "Session discarded" : "Last snap removed")
-        if snaps.isEmpty { resetSession() } else { scheduleCleanups() } // the new last snap loses its trim
+        show(.info, isNewest ? "Last snap removed" : "Snap removed")
+        scheduleCleanups() // its neighbors lose their trim
     }
 
     func discardSession() {
-        guard !isProcessing, !snaps.isEmpty else { return }
+        guard !isProcessing else { return }
+        guard !snaps.isEmpty else { return show(.warning, Self.noSnaps) }
+        monitor.discardPending()
         clearSession()
         show(.info, "Session discarded")
     }
+
+    /// Reopens the session that was finished or discarded last, e.g. to copy it in another format.
+    func restoreSession() {
+        guard canRestore, let archive else { return }
+        self.archive = nil
+        lastError = nil
+        snaps = archive.snaps
+        pairCache = archive.pairCache
+        cleaned = archive.cleaned
+        title = archive.title
+        monitor.isSessionActive = true
+        for snap in snaps where snap.ocr == nil { scheduleOCR(snap) }
+        for snap in snaps where snap.placement == nil { schedulePlacement(snap.id) }
+        scheduleReorder()
+        show(.success, "Session restored")
+    }
+
+    private struct Archive {
+        let snaps: [Snap]
+        let pairCache: [PairKey: StitchOutcome]
+        let cleaned: [String: [MarkdownBlock]]
+        let title: (key: String, text: String)?
+    }
+
+    private static let noSnaps = "No snaps yet · ⌃⇧⌘4"
 
     // MARK: Per-snap text
 
@@ -316,22 +423,47 @@ final class SessionController {
     private func trimmedText(at index: Int) -> TrimmedText? {
         let snap = snaps[index]
         guard let ocr = snap.ocr, snap.status != .checking else { return nil }
+        if snap.status == .covered { return TrimmedText([]) }
         var lower = -Double.infinity
         var upper = Double.infinity
-        if case let .stitched(match) = snap.status { lower = Double(match.cutInCurrent) }
-        if index + 1 < snaps.count {
-            switch snaps[index + 1].status {
+        if case let .stitched(match) = snap.status,
+           let previous = snaps[..<index].last(where: { $0.status != .covered }) {
+            guard let seam = seam(previous, snap, match) else { return nil }
+            lower = seam.inLower
+        }
+        if let next = snaps[(index + 1)...].first(where: { $0.status != .covered }) {
+            switch next.status {
             case .checking: return nil
-            case let .stitched(match): upper = Double(match.cutInPrevious)
+            case let .stitched(match):
+                guard let seam = seam(snap, next, match) else { return nil }
+                upper = seam.inUpper
             default: break
             }
         }
         let key = TrimKey(snap: snap.id, lower: lower, upper: upper)
         if let known = trimmed[key] { return known }
         let text = TrimmedText(MarkdownSerializer.consolidateLists(
-            ocr.filter { $0.center >= lower && $0.center < upper }.map(\.block)))
+            ocr.compactMap { $0.trimmed(from: lower, to: upper) }))
         trimmed[key] = text
         return text
+    }
+
+    private struct Seam {
+        let inUpper: Double
+        let inLower: Double
+    }
+
+    /// The text cut between two stitched snaps, moved so it splits no block of either.
+    /// nil until both snaps are read.
+    private func seam(_ upper: Snap, _ lower: Snap, _ match: StitchMatch) -> Seam? {
+        let key = PairKey(upper: upper.id, lower: lower.id)
+        if let known = seams[key] { return known }
+        guard let upperText = upper.ocr, let lowerText = lower.ocr else { return nil }
+        let cut = PositionedBlock.alignedCut(Double(match.cutInPrevious), upper: upperText, lower: lowerText,
+                                             offset: Double(match.offset), upperHeight: Double(upper.image.height))
+        let seam = Seam(inUpper: cut, inLower: cut - Double(match.offset))
+        seams[key] = seam
+        return seam
     }
 
     private struct TrimKey: Hashable {
@@ -419,18 +551,32 @@ final class SessionController {
     // MARK: Finish
 
     func finish(_ output: Output) {
-        guard !isProcessing else { return }
-        guard !snaps.isEmpty else {
-            show(.warning, "No snaps yet · ⌃⇧⌘4")
-            return
+        // Say so now, not after the whole session was processed.
+        if output == .note, preferences.noteTarget == .folder, let problem = NoteWriter.folderProblem(preferences.folderPath) {
+            return show(.error, problem, for: 6)
         }
+        run { await self.process(output) }
+    }
+
+    /// Runs `work` on the session. Snaps taken before this moment are waited for; snaps
+    /// taken while it runs are kept and added afterwards.
+    private func run(_ work: @escaping () async -> Void) {
+        guard !isProcessing else { return }
         isProcessing = true
-        Task { await process(output) }
+        lastError = nil
+        Task {
+            await monitor.flush()
+            acceptsSnaps = false
+            if snaps.isEmpty { show(.warning, Self.noSnaps) } else { await work() }
+            isProcessing = false
+            acceptsSnaps = true
+            let queued = queuedSnaps
+            queuedSnaps = []
+            queued.forEach(addSnap)
+        }
     }
 
     private func process(_ output: Output) async {
-        defer { isProcessing = false }
-
         // 1. Wait for OCR and stitch checks that are still running (usually just the last snap).
         while true {
             if pendingChecks > 0, let chain = placeChain {
@@ -489,17 +635,22 @@ final class SessionController {
 
         // 4. Output.
         switch output {
-        case .clipboard:
+        case .markdown:
             NoteWriter.copyToClipboard(markdown)
             monitor.ignoreCurrentChange()
             show(.success, "Markdown copied", for: 2)
+            clearSession()
+        case .richText:
+            NoteWriter.copyRichText(blocks, markdown: markdown)
+            monitor.ignoreCurrentChange()
+            show(.success, "Rich text copied", for: 2)
             clearSession()
         case .note:
             do {
                 switch preferences.noteTarget {
                 case .appleNotes:
                     show(.progress, "Creating note…", for: nil)
-                    let note = NoteContent(title: finalTitle, date: captureDate, markdown: markdown, pageImages: [])
+                    let note = NoteContent(title: finalTitle, date: captureDate, blocks: blocks, pageImages: [])
                     try NoteWriter.writeToAppleNotes(note, open: preferences.openNoteAfterCreating)
                     show(.success, "Note created", for: 2)
                 case .folder:
@@ -509,7 +660,7 @@ final class SessionController {
                     let images = saveImages
                         ? await Task.detached { Page.build(from: snapshot).compactMap { $0.render() } }.value
                         : []
-                    let note = NoteContent(title: finalTitle, date: captureDate, markdown: markdown, pageImages: images)
+                    let note = NoteContent(title: finalTitle, date: captureDate, blocks: blocks, pageImages: images)
                     // PNG encoding of tall pages takes a while: keep it off the main thread.
                     let url = try await Task.detached(priority: .userInitiated) {
                         try NoteWriter.writeToFolder(note, folder: URL(fileURLWithPath: path), saveImages: saveImages)
@@ -530,14 +681,7 @@ final class SessionController {
     /// Copies all pages as one stitched image. The session stays open, so the user can
     /// still create a note or copy the Markdown afterwards.
     func copyImage() {
-        guard !isProcessing else { return }
-        guard !snaps.isEmpty else {
-            show(.warning, "No snaps yet · ⌃⇧⌘4")
-            return
-        }
-        isProcessing = true
-        Task {
-            defer { isProcessing = false }
+        run { [self] in
             while pendingChecks > 0, let chain = placeChain {
                 show(.progress, "Stitching…", for: nil)
                 await chain.value
@@ -559,16 +703,17 @@ final class SessionController {
         }
     }
 
+    /// Ends the session. It can be restored until the next one starts.
     private func clearSession() {
+        archive = Archive(snaps: snaps, pairCache: pairCache, cleaned: cleaned, title: title)
         generation += 1
         placeChain = nil
         pendingChecks = 0
+        ocrTasks.removeAll()
         pairCache.removeAll()
+        seams.removeAll()
         snaps.removeAll()
-        resetSession()
-    }
-
-    private func resetSession() {
+        StitchCache.shared.removeAll()
         monitor.isSessionActive = false
         trimmed.removeAll()
         cleaned.removeAll()
@@ -588,6 +733,8 @@ final class SessionController {
 
     private func show(_ kind: StatusMessage.Kind, _ text: String, for seconds: Double? = 2) {
         messageTask?.cancel()
+        if kind == .error { lastError = text }
+        if kind != .progress { AccessibilityNotification.Announcement(text).post() }
         let message = StatusMessage(kind: kind, text: text)
         self.message = message
         guard let seconds else { return }

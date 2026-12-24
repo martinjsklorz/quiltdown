@@ -59,7 +59,8 @@ enum DocumentAssembler {
                 previous[previous.count - 1] = .paragraph(TextJoiner.append(a, trimmed))
                 next.removeFirst()
             }
-        case let (.list(orderedA, startA, itemsA), .list(orderedB, _, itemsB)) where orderedA == orderedB:
+        case let (.list(orderedA, startA, itemsA), .list(orderedB, startB, itemsB))
+            where orderedA == orderedB && (!orderedA || startB > 1):
             previous[previous.count - 1] = .list(ordered: orderedA, start: startA, items: mergeRuns(itemsA, itemsB) { $0 })
             next.removeFirst()
         case let (.table(rowsA), .table(rowsB))
@@ -70,6 +71,9 @@ enum DocumentAssembler {
                 body.removeFirst() // repeated table header on the next page
             }
             previous[previous.count - 1] = .table(rows: mergeRuns(rowsA, body) { $0.joined(separator: " ") })
+            next.removeFirst()
+        case let (.code(linesA), .code(linesB)):
+            previous[previous.count - 1] = .code(lines: mergeRuns(linesA, linesB) { $0 })
             next.removeFirst()
         default:
             break
@@ -99,14 +103,16 @@ enum DocumentAssembler {
         case .heading, .paragraph: return 1
         case let .list(_, _, items): return items.count
         case let .table(rows): return rows.count
+        case let .code(lines): return lines.count
         }
     }
 
     private static func lines(of block: MarkdownBlock) -> [String] {
         switch block {
         case let .heading(_, text), let .paragraph(text): return [stripListMarker(text)]
-        case let .list(_, _, items): return items.map(stripListMarker)
+        case let .list(_, _, items): return items.map { stripListMarker(MarkdownBlock.nestedItem($0)?.text ?? $0) }
         case let .table(rows): return rows.map { stripListMarker($0.filter { !$0.isEmpty }.joined(separator: " ")) }
+        case let .code(lines): return lines
         }
     }
 
@@ -157,9 +163,12 @@ enum DocumentAssembler {
             }
             switch first {
             case let .list(ordered, start, items):
-                result[result.startIndex] = .list(ordered: ordered, start: start + remaining, items: Array(items.dropFirst(remaining)))
+                result[result.startIndex] = .list(ordered: ordered, start: start + MarkdownBlock.numberedCount(Array(items.prefix(remaining))),
+                                                  items: Array(items.dropFirst(remaining)))
             case let .table(rows):
                 result[result.startIndex] = .table(rows: Array(rows.dropFirst(remaining)))
+            case let .code(lines):
+                result[result.startIndex] = .code(lines: Array(lines.dropFirst(remaining)))
             default:
                 result.removeFirst()
             }
@@ -175,6 +184,8 @@ enum DocumentAssembler {
             blocks[blocks.count - 1] = .list(ordered: ordered, start: start, items: Array(items.dropLast()))
         case let .table(rows) where rows.count > 1:
             blocks[blocks.count - 1] = .table(rows: Array(rows.dropLast()))
+        case let .code(lines) where lines.count > 1:
+            blocks[blocks.count - 1] = .code(lines: Array(lines.dropLast()))
         default:
             blocks.removeLast()
         }
@@ -230,6 +241,9 @@ enum DocumentAssembler {
         let fw = Set(fragment.lowercased().split(separator: " "))
         let ww = Set(full.lowercased().split(separator: " "))
         guard !fw.isEmpty else { return false }
+        // "Results 2024" is not a cut-off "Results 2023".
+        let numbers = fw.filter { $0.contains(where: \.isNumber) }
+        guard numbers.isSubset(of: ww) else { return false }
         return Double(fw.intersection(ww).count) / Double(fw.count) >= 0.6
     }
 

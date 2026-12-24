@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 /// Geometry of the camera housing on the built-in display.
@@ -19,13 +20,28 @@ struct NotchGeometry: Equatable {
     }
 }
 
+/// The notch of the current screen setup, updated when screens change (lid closed, monitor plugged in).
+@MainActor
+@Observable
+final class DisplayState {
+    static let shared = DisplayState()
+    private(set) var notch = NotchGeometry.current()
+
+    func update() {
+        let current = NotchGeometry.current()
+        if current != notch { notch = current }
+    }
+}
+
 /// A click-through, non-activating panel wrapped around the notch that shows the
 /// session status (FR10, FR11). It never becomes key or main and ignores the mouse.
+/// On a Mac without a notch, messages appear in a small pill below the menu bar instead.
 @MainActor
 final class NotchPanelController {
     /// Kept small: the shape should read as a slightly wider notch, not a banner.
     static let wingWidth: CGFloat = 52
     static let messageHeight: CGFloat = 18
+    static let pillPanelSize = CGSize(width: 420, height: 48)
 
     private var panel: NSPanel?
     private let session: SessionController
@@ -47,8 +63,17 @@ final class NotchPanelController {
 
     /// Creates, moves or hides the panel for the current screen setup.
     func layout() {
-        guard preferences.notchEnabled, let geometry = NotchGeometry.current() else {
+        DisplayState.shared.update()
+        guard preferences.notchEnabled else {
             panel?.orderOut(nil)
+            return
+        }
+        guard let geometry = DisplayState.shared.notch else {
+            guard let screen = NSScreen.screens.first else { return } // the one with the menu bar
+            let size = Self.pillPanelSize
+            show(MessagePill(session: session), frame: CGRect(
+                x: screen.frame.midX - size.width / 2, y: screen.visibleFrame.maxY - size.height,
+                width: size.width, height: size.height))
             return
         }
         let width = geometry.notchWidth + 2 * Self.wingWidth
@@ -58,10 +83,13 @@ final class NotchPanelController {
             y: geometry.screenFrame.maxY - height,
             width: width, height: height)
 
+        show(NotchView(session: session, geometry: geometry), frame: frame)
+    }
+
+    private func show(_ view: some View, frame: CGRect) {
         let panel = self.panel ?? makePanel()
         panel.contentView = NSHostingView(rootView:
-            NotchView(session: session, geometry: geometry)
-                .frame(width: width, height: height, alignment: .top))
+            view.frame(width: frame.width, height: frame.height, alignment: .top))
         panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
         self.panel = panel
@@ -94,6 +122,7 @@ final class StatusPanel: NSPanel {
 struct NotchView: View {
     let session: SessionController
     let geometry: NotchGeometry
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var isActive: Bool { session.hasSession || session.message != nil || session.isProcessing }
 
@@ -116,6 +145,7 @@ struct NotchView: View {
 
             if let message = session.message {
                 MessageLine(message: message)
+                    .frame(maxWidth: .infinity)
                     .frame(height: NotchPanelController.messageHeight)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 2)
@@ -128,8 +158,8 @@ struct NotchView: View {
                 .fill(Color.black)
         )
         .opacity(isActive ? 1 : 0)
-        .animation(.spring(duration: 0.3), value: session.message)
-        .animation(.spring(duration: 0.3), value: showWings)
+        .animation(reduceMotion ? nil : .spring(duration: 0.3), value: session.message)
+        .animation(reduceMotion ? nil : .spring(duration: 0.3), value: showWings)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
     }
@@ -167,6 +197,28 @@ struct NotchView: View {
     }
 }
 
+/// The current message on Macs without a notch.
+struct MessagePill: View {
+    let session: SessionController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if let message = session.message {
+                MessageLine(message: message)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(.black.opacity(0.88)))
+                    .transition(.opacity)
+            }
+        }
+        .padding(.top, 8)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: session.message)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 private struct MessageLine: View {
     let message: StatusMessage
 
@@ -180,7 +232,6 @@ private struct MessageLine: View {
         }
         .font(.system(size: 10.5, weight: .medium))
         .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder private var icon: some View {

@@ -134,20 +134,20 @@ extension Stitcher {
 
         // MARK: Cut row through whitespace (inside the shared columns)
         let rows = final.rows
-        let mid = (rows.lowerBound + rows.upperBound) / 2
-        var cutB = mid
-        let searchRadius = rows.count / 2 - 1
-        if searchRadius > 0 {
-            let colsA = (final.cols.lowerBound + final.dx)..<(final.cols.upperBound + final.dx)
-            search: for delta in 0...searchRadius {
-                for candidate in [mid + delta, mid - delta] where rows.contains(candidate) {
-                    if fb.rowDeviation(candidate, columns: final.cols) < 2.0,
-                       fa.rowDeviation(candidate + final.dy, columns: colsA) < 2.0 {
-                        cutB = candidate
-                        break search
-                    }
-                }
-            }
+        // When one snap shows all columns of the other, keep as much of it as possible:
+        // the narrower one cuts lines off.
+        let spare = 24
+        let target: Int
+        if final.dx >= 0, final.dx + b.width < a.width - spare {
+            target = rows.upperBound - 1
+        } else if final.dx <= 0, a.width - final.dx < b.width - spare {
+            target = rows.lowerBound
+        } else {
+            target = (rows.lowerBound + rows.upperBound) / 2
+        }
+        let colsA = (final.cols.lowerBound + final.dx)..<(final.cols.upperBound + final.dx)
+        let cutB = whitespaceRow(near: target, in: rows) {
+            max(fb.rowDeviation($0, columns: final.cols), fa.rowDeviation($0 + final.dy, columns: colsA))
         }
         return .stitched(StitchMatch(
             offset: final.dy, xOffset: final.dx,
@@ -237,11 +237,14 @@ extension Stitcher {
               rows.upperBound <= b.height, cols.upperBound <= b.width
         else { return nil }
         var totals = PairTotals()
+        var columnsA = [UInt32](repeating: 0, count: w), columnsB = columnsA
         a.pixels.withUnsafeBufferPointer { pa in
             b.pixels.withUnsafeBufferPointer { pb in
                 for r in stride(from: rows.lowerBound, to: rows.upperBound, by: rowStride) {
                     let ra = pa.baseAddress! + (r + dy) * a.width + cols.lowerBound + dx
                     let rb = pb.baseAddress! + r * b.width + cols.lowerBound
+                    PixelSums.add(ra, to: &columnsA)
+                    PixelSums.add(rb, to: &columnsB)
                     let (sumA, squaresA) = PixelSums.sumAndSquares(ra, w)
                     let (sumB, squaresB) = PixelSums.sumAndSquares(rb, w)
                     totals.sumA += Int(sumA); totals.squaresA += Int(squaresA)
@@ -250,7 +253,7 @@ extension Stitcher {
                 }
             }
         }
-        return totals.correlation(count: w * ((rows.count + rowStride - 1) / rowStride))
+        return totals.correlation(columnsA: columnsA, columnsB: columnsB, rows: (rows.count + rowStride - 1) / rowStride)
     }
 
     // MARK: - Phase correlation

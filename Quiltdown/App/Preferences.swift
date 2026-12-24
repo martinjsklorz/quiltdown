@@ -62,6 +62,11 @@ final class Preferences {
         didSet { defaults.set(didAnnounceAIUnavailable, forKey: Keys.aiAnnounced) }
     }
 
+    /// The first launch says how to start; a menu bar app shows nothing otherwise.
+    var didWelcome: Bool {
+        didSet { defaults.set(didWelcome, forKey: Keys.welcomed) }
+    }
+
     private init() {
         noteTarget = NoteTarget(rawValue: defaults.string(forKey: Keys.noteTarget) ?? "") ?? .appleNotes
         folderPath = defaults.string(forKey: Keys.folderPath)
@@ -71,6 +76,7 @@ final class Preferences {
         notchEnabled = defaults.object(forKey: Keys.notchEnabled) as? Bool ?? true
         stitchThreshold = defaults.object(forKey: Keys.stitchThreshold) as? Double ?? 0.92
         didAnnounceAIUnavailable = defaults.bool(forKey: Keys.aiAnnounced)
+        didWelcome = defaults.bool(forKey: Keys.welcomed)
     }
 
     private enum Keys {
@@ -82,5 +88,6 @@ final class Preferences {
         static let notchEnabled = "notchEnabled"
         static let stitchThreshold = "stitchThreshold"
         static let aiAnnounced = "didAnnounceAIUnavailable"
+        static let welcomed = "didWelcome"
     }
 }

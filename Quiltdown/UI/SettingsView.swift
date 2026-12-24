@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -71,6 +72,8 @@ private struct ToolbarFocusClearer: NSViewRepresentable {
 
 private struct GeneralSettings: View {
     @Bindable private var preferences = Preferences.shared
+    @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginProblem: String?
     var onNotchSettingChanged: () -> Void
 
     var body: some View {
@@ -79,10 +82,17 @@ private struct GeneralSettings: View {
                 Picker("Target", selection: $preferences.noteTarget) {
                     ForEach(NoteTarget.allCases) { Text($0.title).tag($0) }
                 }
+                .onChange(of: preferences.noteTarget) { _, target in
+                    if target == .folder, preferences.folderPath == nil { chooseFolder() }
+                }
                 if preferences.noteTarget == .folder {
                     HStack {
+                        if NoteWriter.folderProblem(preferences.folderPath) != nil {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel("Folder missing")
+                        }
                         Text(preferences.folderPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "No folder chosen")
-                            .foregroundStyle(preferences.folderPath == nil ? .secondary : .primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer()
@@ -111,13 +121,26 @@ private struct GeneralSettings: View {
                             .frame(width: 36)
                     }
                 }
+                Text("Lower joins more snaps, higher starts more new pages. Applies to new snaps. The default is \(0.92, format: .number).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Status") {
-                Toggle("Show status around the notch", isOn: $preferences.notchEnabled)
+                Toggle("Show status messages at the top of the screen", isOn: $preferences.notchEnabled)
                     .onChange(of: preferences.notchEnabled) { onNotchSettingChanged() }
-                if NotchGeometry.current() == nil {
-                    Text("No notch detected: the menu bar item shows the snap and stitched counts.")
+                Text(DisplayState.shared.notch == nil
+                    ? "Messages appear briefly below the menu bar. The menu bar item shows the snap and stitched counts."
+                    : "Messages and the snap and stitched counts appear around the notch.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("App") {
+                Toggle("Open at login", isOn: $opensAtLogin)
+                    .onChange(of: opensAtLogin) { _, isOn in setOpensAtLogin(isOn) }
+                if let loginProblem {
+                    Text(loginProblem)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -131,6 +154,21 @@ private struct GeneralSettings: View {
         case .available: return "On-device model ready. It removes interface clutter (menus, buttons, banners) and never changes words."
         case let .unavailable(reason): return "\(reason). Quiltdown uses its basic Markdown instead."
         }
+    }
+
+    private func setOpensAtLogin(_ isOn: Bool) {
+        let service = SMAppService.mainApp
+        guard isOn != (service.status == .enabled) else { return }
+        loginProblem = nil
+        do {
+            if isOn { try service.register() } else { try service.unregister() }
+        } catch {
+            loginProblem = error.localizedDescription
+        }
+        if service.status == .requiresApproval {
+            loginProblem = "Allow Quiltdown in System Settings › General › Login Items."
+        }
+        opensAtLogin = service.status == .enabled
     }
 
     private func chooseFolder() {
@@ -187,74 +225,84 @@ private struct AboutSettings: View {
 }
 
 private struct HotKeySettings: View {
-    @State private var refresh = 0
+    private let hotKeys = HotKeyManager.shared
+    /// Only one shortcut is recorded at a time.
+    @State private var recording: HotKeyAction?
+    @State private var problem: (action: HotKeyAction, text: String)?
+    @State private var monitor: Any?
 
     var body: some View {
         Form {
             Section {
                 ForEach(HotKeyAction.allCases) { action in
-                    LabeledContent(action.title) {
-                        ShortcutRecorder(action: action) { refresh += 1 }
+                    LabeledContent {
+                        Button {
+                            recording == action ? stop() : start(action)
+                        } label: {
+                            Text(recording == action ? "Press keys…" : hotKeys.combo(for: action).displayString)
+                                .font(.body.monospaced())
+                                .frame(minWidth: 110)
+                        }
+                        .accessibilityLabel("\(action.title) shortcut")
+                        .accessibilityValue(recording == action ? "Recording" : hotKeys.combo(for: action).displayString)
+                    } label: {
+                        Text(action.title)
+                        if let text = problemText(action) {
+                            Text("\(Image(systemName: "exclamationmark.triangle.fill")) \(text)")
+                        }
                     }
                 }
             } footer: {
-                Text("Snap regions with the built-in ⌃⇧⌘4 (copy to clipboard). Click a shortcut, then press the new keys. Esc cancels.")
+                Text("Click a shortcut, then press the new keys. Use an F-key or at least two modifier keys. Esc cancels.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Section {
                 Button("Restore defaults") {
-                    HotKeyManager.shared.resetToDefaults()
-                    refresh += 1
+                    stop()
+                    problem = nil
+                    hotKeys.resetToDefaults()
                 }
             }
         }
         .formStyle(.grouped)
-        .id(refresh)
-    }
-}
-
-/// Click to record a new global shortcut.
-private struct ShortcutRecorder: View {
-    let action: HotKeyAction
-    var onChange: () -> Void
-
-    @State private var isRecording = false
-    @State private var monitor: Any?
-
-    var body: some View {
-        Button {
-            isRecording ? stop() : start()
-        } label: {
-            Text(isRecording ? "Press keys…" : HotKeyManager.shared.combo(for: action).displayString)
-                .font(.body.monospaced())
-                .frame(minWidth: 110)
-        }
         .onDisappear(perform: stop)
+        // Global hotkeys are off while recording, so never leave it running in the background.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in stop() }
     }
 
-    private func start() {
-        isRecording = true
-        HotKeyManager.shared.suspend()
+    private func problemText(_ action: HotKeyAction) -> String? {
+        if let problem, problem.action == action { return problem.text }
+        return recording == nil && hotKeys.unavailable.contains(action) ? "Used by another app" : nil
+    }
+
+    private func start(_ action: HotKeyAction) {
+        stop()
+        problem = nil
+        recording = action
+        hotKeys.suspend()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == 53 { // Esc
                 stop()
-                return nil
-            }
-            if let combo = KeyCombo(event: event) {
-                HotKeyManager.shared.setCombo(combo, for: action)
+            } else if let combo = KeyCombo(event: event) {
                 stop()
-                onChange()
+                if let text = hotKeys.setCombo(combo, for: action) {
+                    NSSound.beep()
+                    problem = (action, text)
+                }
+            } else {
+                NSSound.beep()
+                problem = (action, "Use an F-key or at least two modifier keys")
             }
             return nil
         }
     }
 
     private func stop() {
-        guard isRecording else { return }
-        isRecording = false
+        guard recording != nil else { return }
+        recording = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
-        HotKeyManager.shared.resume()
+        hotKeys.resume()
     }
 }

@@ -78,7 +78,7 @@ enum MarkdownCleaner {
             let flagged = Set(answer.map { $0 + range.lowerBound }).filter(range.contains)
             // Only short plain lines can be clutter; a model that flags real content, or
             // much of the snap, is not trusted for this chunk.
-            guard flagged.isSubset(of: removable), flagged.count <= max(2, range.count / 4) else {
+            guard flagged.isSubset(of: removable), flagged.count <= range.count / 4 else {
                 rejected += 1
                 continue
             }
@@ -129,8 +129,9 @@ enum MarkdownCleaner {
         return text.count <= 60 && text.split(separator: " ").count <= 8
     }
 
+    /// A bare "3/4" is not taken for a page number: it may be a date, a fraction or "24/7".
     nonisolated(unsafe) private static let pageNumber =
-        /^(?i)(seite|page|p\.|s\.)\s*\d+(\s*(von|of|\/)\s*\d+)?$|^\d+\s*(\/|von|of)\s*\d+$/
+        /^(?i)(seite|page|p\.|s\.)\s*\d+(\s*(von|of|\/)\s*\d+)?$|^\d+\s*(von|of)\s*\d+$/
     nonisolated(unsafe) private static let timestamp = /^\d{1,2}:\d{2}(:\d{2})?\s*\/\s*\d{1,2}:\d{2}(:\d{2})?$/
 
     private static func isObviousClutter(_ block: MarkdownBlock) -> Bool {

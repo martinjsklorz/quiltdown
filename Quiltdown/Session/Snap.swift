@@ -12,16 +12,27 @@ struct Snap: Identifiable {
         case stitched(StitchMatch)
         /// Did not overlap the previous snap: starts a new page.
         case newPage(NoOverlapReason)
+        /// Another snap of the page shows all of it, so it adds nothing to the output.
+        case covered
 
         var isStitched: Bool {
-            if case .stitched = self { return true }
-            return false
+            switch self {
+            case .stitched, .covered: return true
+            default: return false
+            }
+        }
+        var startsPage: Bool {
+            switch self {
+            case .first, .newPage: return true
+            default: return false
+            }
         }
     }
 
     let id = UUID()
     let image: CGImage
     let hash: PerceptualHash?
+    var thumbnail: CGImage?
     let capturedAt = Date()
     var status: Status = .checking
     /// Where the snap sits in the scrolled document; nil until it was matched.
@@ -31,6 +42,28 @@ struct Snap: Identifiable {
     /// OCR result, read in the background as soon as the snap arrives. nil = not read yet.
     var ocr: [PositionedBlock]?
     var ocrFailed = false
+    /// The snap was read, but nothing was found in it.
+    var hasNoText: Bool { ocr?.isEmpty == true }
+}
+
+extension Snap {
+    /// Snaps that show nothing new: another snap of the same page covers their whole area
+    /// (of two equal ones, the later). They must not take part in stitching, because a pair
+    /// cut assumes that the lower snap continues below the upper one.
+    static func coveredIDs(in snaps: [Snap], tolerance: Int = 4) -> Set<UUID> {
+        func area(_ s: Snap) -> (page: Int, x0: Int, x1: Int, y0: Int, y1: Int)? {
+            s.placement.map { ($0.page, $0.x, $0.x + s.image.width, $0.y, $0.y + s.image.height) }
+        }
+        var covered = Set<UUID>()
+        for s in snaps.sorted(by: { $0.capturedAt > $1.capturedAt }) { // newest first: it loses a tie
+            guard let a = area(s) else { continue }
+            if snaps.contains(where: { o in
+                guard o.id != s.id, !covered.contains(o.id), let b = area(o), a.page == b.page else { return false }
+                return a.x0 >= b.x0 - tolerance && a.x1 <= b.x1 + tolerance && a.y0 >= b.y0 - tolerance && a.y1 <= b.y1 + tolerance
+            }) { covered.insert(s.id) }
+        }
+        return covered
+    }
 }
 
 /// Position of a snap in document coordinates (device pixels). Snaps that overlap
@@ -65,6 +98,7 @@ struct Page {
     static func build(from snaps: [Snap]) -> [Page] {
         var pages: [Page] = []
         for snap in snaps {
+            if snap.status == .covered { continue }
             let full = PageSegment(snapID: snap.id, image: snap.image, top: 0, bottom: snap.image.height)
             switch snap.status {
             case let .stitched(match):
@@ -92,28 +126,6 @@ struct Page {
             for i in page.segments.indices { page.segments[i].x -= minX }
             return page
         }
-    }
-
-    /// Splits the page into images no taller than `maxAspect` × width, cutting only at
-    /// segment boundaries (which run through whitespace). Very tall pages hurt OCR,
-    /// because Vision downsamples the input.
-    func renderTiles(maxAspect: Double = 1.4) -> [CGImage] {
-        let limit = Int(Double(width) * maxAspect)
-        var tiles: [CGImage] = []
-        var group: [PageSegment] = []
-        var groupHeight = 0
-        for segment in segments {
-            let h = segment.bottom - segment.top
-            if !group.isEmpty && groupHeight + h > limit {
-                if let image = Self.compose(group, width: width) { tiles.append(image) }
-                group = []
-                groupHeight = 0
-            }
-            group.append(segment)
-            groupHeight += h
-        }
-        if !group.isEmpty, let image = Self.compose(group, width: width) { tiles.append(image) }
-        return tiles
     }
 
     func render() -> CGImage? { Self.compose(segments, width: width) }

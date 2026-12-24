@@ -1,10 +1,12 @@
 import AppKit
 import Carbon.HIToolbox
+import Observation
 
 /// The session actions (FR8).
 enum HotKeyAction: String, CaseIterable, Identifiable, Codable {
     case createNote
     case copyMarkdown
+    case copyRichText
     case copyImage
     case removeLastSnap
     case discardSession
@@ -15,6 +17,7 @@ enum HotKeyAction: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .createNote: return "Create note"
         case .copyMarkdown: return "Copy Markdown"
+        case .copyRichText: return "Copy rich text"
         case .copyImage: return "Copy image"
         case .removeLastSnap: return "Remove last snap"
         case .discardSession: return "Discard session"
@@ -24,10 +27,11 @@ enum HotKeyAction: String, CaseIterable, Identifiable, Codable {
     var defaultCombo: KeyCombo {
         let mods = UInt32(controlKey | optionKey | cmdKey)
         switch self {
-        case .createNote: return KeyCombo(keyCode: UInt32(kVK_ANSI_N), modifiers: mods)
-        case .copyMarkdown: return KeyCombo(keyCode: UInt32(kVK_ANSI_C), modifiers: mods)
-        case .copyImage: return KeyCombo(keyCode: UInt32(kVK_ANSI_I), modifiers: mods)
-        case .removeLastSnap: return KeyCombo(keyCode: UInt32(kVK_ANSI_Z), modifiers: mods)
+        case .createNote: return KeyCombo(letter: "N", fallback: kVK_ANSI_N, modifiers: mods)
+        case .copyMarkdown: return KeyCombo(letter: "C", fallback: kVK_ANSI_C, modifiers: mods)
+        case .copyRichText: return KeyCombo(letter: "R", fallback: kVK_ANSI_R, modifiers: mods)
+        case .copyImage: return KeyCombo(letter: "I", fallback: kVK_ANSI_I, modifiers: mods)
+        case .removeLastSnap: return KeyCombo(letter: "Z", fallback: kVK_ANSI_Z, modifiers: mods)
         case .discardSession: return KeyCombo(keyCode: UInt32(kVK_Delete), modifiers: mods)
         }
     }
@@ -43,6 +47,15 @@ struct KeyCombo: Codable, Equatable {
         self.modifiers = modifiers
     }
 
+    /// The key that types `letter` in the current layout: key codes are positions, and the
+    /// "Z" position of a US keyboard is "Y" on a German one.
+    init(letter: String, fallback: Int, modifiers: UInt32) {
+        let code = (0..<UInt32(kVK_ANSI_KeypadDecimal)).first { Self.keyName($0) == letter }
+        self.init(keyCode: code ?? UInt32(fallback), modifiers: modifiers)
+    }
+
+    /// nil for keys that must stay free: a global hotkey takes the keys away from every app,
+    /// so ⌘C or a plain letter is not accepted. F-keys need no modifier.
     init?(event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         var mods: UInt32 = 0
@@ -50,8 +63,8 @@ struct KeyCombo: Codable, Equatable {
         if flags.contains(.option) { mods |= UInt32(optionKey) }
         if flags.contains(.control) { mods |= UInt32(controlKey) }
         if flags.contains(.shift) { mods |= UInt32(shiftKey) }
-        // Require at least one of ⌘ ⌥ ⌃ so plain typing is never captured.
-        guard mods & UInt32(cmdKey | optionKey | controlKey) != 0 else { return nil }
+        let isFunctionKey = Self.fKeys[Int(event.keyCode)] != nil
+        guard isFunctionKey || mods.nonzeroBitCount >= 2 else { return nil }
         self.init(keyCode: UInt32(event.keyCode), modifiers: mods)
     }
 
@@ -108,34 +121,52 @@ struct KeyCombo: Codable, Equatable {
 /// Registers global hotkeys with Carbon's `RegisterEventHotKey`, which needs no
 /// Accessibility or Input Monitoring permission.
 @MainActor
+@Observable
 final class HotKeyManager {
     static let shared = HotKeyManager()
 
-    var handler: ((HotKeyAction) -> Void)?
+    @ObservationIgnored var handler: ((HotKeyAction) -> Void)?
 
-    private var refs: [HotKeyAction: EventHotKeyRef] = [:]
-    private var eventHandler: EventHandlerRef?
+    private var combos: [HotKeyAction: KeyCombo] = [:]
+    /// Actions whose shortcut macOS refused, because another app holds it.
+    private(set) var unavailable = Set<HotKeyAction>()
+    @ObservationIgnored private var refs: [HotKeyAction: EventHotKeyRef] = [:]
+    @ObservationIgnored private var eventHandler: EventHandlerRef?
     private let signature: OSType = 0x5154_4457 // 'QTDW'
 
-    private init() {}
+    private init() { loadCombos() }
 
-    func combo(for action: HotKeyAction) -> KeyCombo {
-        if let data = UserDefaults.standard.data(forKey: key(action)),
-           let combo = try? JSONDecoder().decode(KeyCombo.self, from: data) {
-            return combo
+    private func loadCombos() {
+        for action in HotKeyAction.allCases {
+            let stored = UserDefaults.standard.data(forKey: key(action))
+            combos[action] = stored.flatMap { try? JSONDecoder().decode(KeyCombo.self, from: $0) } ?? action.defaultCombo
         }
-        return action.defaultCombo
     }
 
-    func setCombo(_ combo: KeyCombo, for action: HotKeyAction) {
+    func combo(for action: HotKeyAction) -> KeyCombo { combos[action] ?? action.defaultCombo }
+
+    /// Changes a shortcut. Returns the reason if it cannot be used; the old one then stays.
+    func setCombo(_ combo: KeyCombo, for action: HotKeyAction) -> String? {
+        if let other = HotKeyAction.allCases.first(where: { $0 != action && self.combo(for: $0) == combo }) {
+            return "\(combo.displayString) is already used for “\(other.title)”"
+        }
+        let previous = self.combo(for: action)
+        combos[action] = combo
+        registerAll()
+        if unavailable.contains(action) {
+            combos[action] = previous
+            registerAll()
+            return "\(combo.displayString) is used by another app"
+        }
         if let data = try? JSONEncoder().encode(combo) {
             UserDefaults.standard.set(data, forKey: key(action))
         }
-        registerAll()
+        return nil
     }
 
     func resetToDefaults() {
         HotKeyAction.allCases.forEach { UserDefaults.standard.removeObject(forKey: key($0)) }
+        loadCombos()
         registerAll()
     }
 
@@ -146,13 +177,15 @@ final class HotKeyManager {
     func registerAll() {
         installHandlerIfNeeded()
         unregisterAll()
+        var refused = Set<HotKeyAction>()
         for (index, action) in HotKeyAction.allCases.enumerated() {
             let combo = combo(for: action)
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: signature, id: UInt32(index + 1))
             let status = RegisterEventHotKey(combo.keyCode, combo.modifiers, id, GetEventDispatcherTarget(), 0, &ref)
-            if status == noErr, let ref { refs[action] = ref }
+            if status == noErr, let ref { refs[action] = ref } else { refused.insert(action) }
         }
+        if refused != unavailable { unavailable = refused }
     }
 
     private func unregisterAll() {

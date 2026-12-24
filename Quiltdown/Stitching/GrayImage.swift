@@ -5,7 +5,7 @@ import CoreGraphics
 ///
 /// Pixels stay 8-bit at every resolution: the sums below are exact in integers and
 /// read a quarter of the memory floats would need, which is what limits full-size snaps.
-struct GrayImage {
+struct GrayImage: Equatable {
     let width: Int
     let height: Int
     let pixels: [UInt8]
@@ -140,6 +140,13 @@ enum PixelSums {
     }
 
     @inline(__always)
+    static func add(_ a: Row, to columns: inout [UInt32]) {
+        columns.withUnsafeMutableBufferPointer { c in
+            for i in 0..<c.count { c[i] &+= UInt32(a[i]) }
+        }
+    }
+
+    @inline(__always)
     static func absoluteDifference(_ a: Row, _ b: Row, _ n: Int) -> UInt32 {
         var sum: UInt32 = 0
         for i in 0..<n { sum &+= UInt32(max(a[i], b[i]) &- min(a[i], b[i])) }
@@ -183,6 +190,14 @@ final class StitchCache: @unchecked Sendable {
                 entries.remove(at: oldest)
             }
             return value
+        }
+    }
+
+    /// Frees everything, so finished or discarded screenshots do not stay in memory.
+    func removeAll() {
+        lock.withLock {
+            entries.removeAll()
+            totalBytes = 0
         }
     }
 
